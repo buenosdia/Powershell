@@ -19,6 +19,7 @@ logs/
 secrets/
 
 # PowerShell test & packaging outputs
+scratch/
 TestResults/
 testResults.xml
 coverage.xml
