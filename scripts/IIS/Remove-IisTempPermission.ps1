@@ -1,4 +1,5 @@
 #requires -Version 5.1
+
 <#
 .SYNOPSIS
 Removes explicit IIS_IUSRS allow permissions from C:\Windows\Temp.

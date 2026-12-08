@@ -1,0 +1,136 @@
+# IisFeatures.dsc.config.yaml - DSC v3 configuration document
+#
+# What it does
+#   Installs the IIS role, the .NET 4.x / WCF / WAS features, SNMP and (optionally)
+#   the IIS management tools and .NET Framework 3.5 that WebServerDsc.ps1 installs.
+#   It is the "IisFeatures" piece of splitting WebServerDsc.ps1 into DSC v3 documents
+#   and only installs features: it never removes one.
+#
+# Resource
+#   Microsoft.Windows/WindowsFeatureList (ships with DSC 3.3, DISM API). It takes DISM
+#   feature names, NOT the ServerManager names WebServerDsc.ps1 uses (Web-Server is
+#   IIS-WebServerRole, NET-Framework-Core is NetFx3, ...). Each default below is
+#   followed by the ServerManager name it replaces. Names marked "Server only" do not
+#   exist on Windows client and could not be checked when this file was written:
+#   confirm them on the target with  dism /online /get-features /format:table
+#
+# What it needs
+#   - Windows Server 2016 or later, an elevated session.
+#   - dsc.exe 3.3 or later installed from the zip release on GitHub
+#     (PowerShell/DSC releases). The MSIX package (winget / Microsoft Store) refuses to
+#     run the DISM resources: "This resource currently is not supported when installed
+#     via Appx".
+#   - .NET 3.5 (NetFx3) payload: its files are removed from Server images, so give
+#     net35SourcePaths (a "sources\sxs" folder from the matching Server ISO, local path)
+#     or set limitAccess to false so DISM may use Windows Update / WSUS.
+#   - No PowerShell: the resource is a native executable.
+#
+# Surprises
+#   - enableAll (default true) also enables the parent features DISM requires, like
+#     Install-WindowsFeature does (e.g. WAS-WindowsActivationService, NetFx3ServerFeatures).
+#     IIS-NetFxExtensibility and IIS-ASPNET need NetFx3, so they pull in .NET 3.5 even
+#     when installNet35 is false.
+#   - A feature name DISM does not know is reported with _exist: false.
+#   - Some features need a restart: set returns _restartRequired. DSC does not restart.
+#
+# How to run (elevated, from this folder)
+#   dsc config test --file ./IisFeatures.dsc.config.yaml
+#   dsc config --parameters-file ./my.parameters.yaml test --file ./IisFeatures.dsc.config.yaml
+#   dsc config set --file ./IisFeatures.dsc.config.yaml --what-if    # plan only
+#   dsc config set --file ./IisFeatures.dsc.config.yaml              # install
+#
+# Example parameters file (YAML):
+#   parameters:
+#     net35SourcePaths: [ 'D:\sources\sxs' ]
+#     includeManagementTools: false
+$schema: https://aka.ms/dsc/schemas/v3/bundled/config/document.json
+directives:
+  securityContext: elevated
+parameters:
+  features:
+    type: array
+    minLength: 1
+    description: DISM names of the features to install (the IIS role must be included).
+    defaultValue:
+      - NetFx4ServerFeatures            # NET-Framework-45-Features (Server only)
+      - NetFx4                          # NET-Framework-45-Core (Server only)
+      - NetFx4Extended-ASPNET45         # NET-Framework-45-ASPNET
+      - WCF-Services45                  # NET-WCF-Services45
+      - WCF-HTTP-Activation45           # NET-WCF-HTTP-Activation45
+      - WCF-TCP-PortSharing45           # NET-WCF-TCP-PortSharing45
+      - WAS-ProcessModel                # WAS-Process-Model
+      - WAS-NetFxEnvironment            # WAS-NET-Environment
+      - WAS-ConfigurationAPI            # WAS-Config-APIs
+      - RSAT-SNMP                       # RSAT-SNMP (Server only, name unverified)
+      - WMISnmpProvider                 # SNMP-WMI-Provider (Server only)
+      - IIS-WebServerRole               # Web-Server
+      - IIS-WebServer                   # Web-WebServer
+      - IIS-CommonHttpFeatures          # Web-Common-Http
+      - IIS-DefaultDocument             # Web-Default-Doc
+      - IIS-DirectoryBrowsing           # Web-Dir-Browsing
+      - IIS-HttpErrors                  # Web-Http-Errors
+      - IIS-StaticContent               # Web-Static-Content
+      - IIS-HttpRedirect                # Web-Http-Redirect
+      - IIS-HealthAndDiagnostics        # Web-Health
+      - IIS-HttpLogging                 # Web-Http-Logging
+      - IIS-CustomLogging               # Web-Custom-Logging
+      - IIS-LoggingLibraries            # Web-Log-Libraries
+      - IIS-RequestMonitor              # Web-Request-Monitor
+      - IIS-HttpTracing                 # Web-Http-Tracing
+      - IIS-Performance                 # Web-Performance
+      - IIS-HttpCompressionStatic       # Web-Stat-Compression
+      - IIS-HttpCompressionDynamic      # Web-Dyn-Compression
+      - IIS-Security                    # Web-Security
+      - IIS-RequestFiltering            # Web-Filtering
+      - IIS-BasicAuthentication         # Web-Basic-Auth
+      - IIS-IPSecurity                  # Web-IP-Security
+      - IIS-URLAuthorization            # Web-Url-Auth
+      - IIS-ApplicationDevelopment      # Web-App-Dev
+      - IIS-NetFxExtensibility          # Web-Net-Ext (needs NetFx3)
+      - IIS-NetFxExtensibility45        # Web-Net-Ext45
+      - IIS-ASP                         # Web-ASP
+      - IIS-ASPNET                      # Web-Asp-Net (needs NetFx3)
+      - IIS-ASPNET45                    # Web-Asp-Net45
+      - IIS-ISAPIExtensions             # Web-ISAPI-Ext
+      - IIS-ISAPIFilter                 # Web-ISAPI-Filter
+      - IIS-ServerSideIncludes          # Web-Includes
+  includeManagementTools:
+    type: bool
+    defaultValue: true
+    description: Also install managementFeatures (WebServerDsc.ps1 installs them).
+  managementFeatures:
+    type: array
+    description: DISM names of the IIS management tools installed when includeManagementTools is true.
+    defaultValue:
+      - IIS-WebServerManagementTools    # Web-Mgmt-Tools
+      - IIS-ManagementConsole           # Web-Mgmt-Console
+      - IIS-IIS6ManagementCompatibility # Web-Mgmt-Compat
+      - IIS-Metabase                    # Web-Metabase
+      - IIS-LegacySnapIn                # Web-Lgcy-Mgmt-Console (Server only)
+      - IIS-LegacyScripts               # Web-Lgcy-Scripting
+      - IIS-WMICompatibility            # Web-WMI
+      - IIS-ManagementScriptingTools    # Web-Scripting-Tools
+      - IIS-ManagementService           # Web-Mgmt-Service (remote IIS management service, WMSvc)
+  installNet35:
+    type: bool
+    defaultValue: true
+    description: Install .NET Framework 3.5 (NetFx3, ServerManager NET-Framework-Core).
+  net35SourcePaths:
+    type: array
+    defaultValue: []
+    description: Local folders with the feature payload, e.g. a mounted Server ISO's sources\sxs.
+  limitAccess:
+    type: bool
+    defaultValue: true
+    description: Do not let DISM download payloads from Windows Update / WSUS; only net35SourcePaths are used.
+  enableAll:
+    type: bool
+    defaultValue: true
+    description: Also enable the parent features each feature depends on (like Install-WindowsFeature).
+variables:
+  featureNames: "[union(if(parameters('installNet35'), createArray('NetFx3'), createArray()), parameters('features'), if(parameters('includeManagementTools'), parameters('managementFeatures'), createArray()))]"
+resources:
+  - name: IIS and dotNET features
+    type: Microsoft.Windows/WindowsFeatureList
+    properties:
+      features: "[map(variables('featureNames'), lambda('name', createObject('featureName', lambdaVariables('name'), 'state', 'Installed', 'enableAll', parameters('enableAll'), 'sourcePaths', parameters('net35SourcePaths'), 'limitAccess', parameters('limitAccess'))))]"

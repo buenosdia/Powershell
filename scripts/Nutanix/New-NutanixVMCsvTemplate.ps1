@@ -1,4 +1,5 @@
 #requires -Version 5.1
+
 <#
 .SYNOPSIS
 Creates a CSV template for Deploy-NutanixVMsFromCsv.ps1.
