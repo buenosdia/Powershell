@@ -1,0 +1,607 @@
+#requires -Version 5.1
+<#
+.SYNOPSIS
+Deploys AHV VMs from Prism Central templates with explicit hardware sizing.
+
+.DESCRIPTION
+Deploys one VM from parameters, or several from -VM or the pipeline (hashtables or
+objects with the same property names as the parameters).
+
+Required: Name, Template, Cluster, Subnet, IPAddress, CpuSockets, CoresPerSocket, MemoryGiB.
+On an unmanaged subnet, GuestOS, PrefixLength, and Gateway are also required, and the IP
+is set in the guest by Sysprep (Windows) or cloud-init (Linux), so the template must
+support that. Each VM gets one NIC on the chosen subnet in place of the template's NICs.
+
+All VMs are validated before anything is deployed. Deployment stops at the first error;
+VMs already created stay in Prism, so remove them from the input before retrying.
+
+.EXAMPLE
+.\Deploy-NutanixVMs.ps1 -PrismCentral pc.example.com -Name app01 -Template W2022-Gold -Cluster AHV01 -Subnet VLAN20 -IPAddress 10.0.20.31 -CpuSockets 2 -CoresPerSocket 1 -MemoryGiB 8 -WhatIf
+
+.EXAMPLE
+$Vms = @(
+    @{ Name = 'web01'; Template = 'Ubuntu-24'; Cluster = 'AHV01'; Subnet = 'VLAN10'; IPAddress = '10.0.10.21'
+       CpuSockets = 2; CoresPerSocket = 1; MemoryGiB = 4; GuestOS = 'Linux'; PrefixLength = 24
+       Gateway = '10.0.10.1'; DnsServers = '10.0.0.10', '10.0.0.11' }
+    @{ Name = 'web02'; Template = 'Ubuntu-24'; Cluster = 'AHV01'; Subnet = 'VLAN10'; IPAddress = '10.0.10.22'
+       CpuSockets = 2; CoresPerSocket = 1; MemoryGiB = 4; GuestOS = 'Linux'; PrefixLength = 24
+       Gateway = '10.0.10.1'; DnsServers = '10.0.0.10', '10.0.0.11' }
+)
+$Vms | .\Deploy-NutanixVMs.ps1 -PrismCentral pc.example.com -PowerOn -Verbose
+#>
+[CmdletBinding(SupportsShouldProcess, DefaultParameterSetName = 'Single')]
+param(
+    [Parameter(Mandatory)] [string]$PrismCentral,
+
+    [Parameter(Mandatory, ParameterSetName = 'Single')] [string]$Name,
+    [Parameter(Mandatory, ParameterSetName = 'Single')] [string]$Template,
+    [Parameter(Mandatory, ParameterSetName = 'Single')] [string]$Cluster,
+    [Parameter(Mandatory, ParameterSetName = 'Single')] [string]$Subnet,
+    [Parameter(Mandatory, ParameterSetName = 'Single')] [string]$IPAddress,
+    [Parameter(Mandatory, ParameterSetName = 'Single')] [int]$CpuSockets,
+    [Parameter(Mandatory, ParameterSetName = 'Single')] [int]$CoresPerSocket,
+    [Parameter(Mandatory, ParameterSetName = 'Single')] [int]$MemoryGiB,
+    [Parameter(ParameterSetName = 'Single')] [int]$ThreadsPerCore,
+    [Parameter(ParameterSetName = 'Single')] [ValidateSet('Windows', 'Linux')] [string]$GuestOS,
+    [Parameter(ParameterSetName = 'Single')] [int]$PrefixLength,
+    [Parameter(ParameterSetName = 'Single')] [string]$Gateway,
+    [Parameter(ParameterSetName = 'Single')] [string[]]$DnsServers,
+    [Parameter(ParameterSetName = 'Single')] [string]$DnsSuffix,
+    [Parameter(ParameterSetName = 'Single')] [string]$TimeZone,
+    [Parameter(ParameterSetName = 'Single')] [string]$WindowsInterfaceName,
+    [Parameter(ParameterSetName = 'Single')] [ValidateSet('netplan', 'nmcli')] [string]$LinuxNetworkTool,
+
+    [Parameter(Mandatory, ParameterSetName = 'VM', ValueFromPipeline)] [object[]]$VM,
+
+    [pscredential]$Credential,
+    [securestring]$AdminPassword,
+    [switch]$PowerOn,
+    [switch]$SkipCertificateCheck,
+    [ValidateRange(1, 65535)] [int]$Port = 9440,
+    [ValidateRange(10, 86400)] [int]$TimeoutSeconds = 900,
+    [ValidatePattern('^v4\.\d+$')] [string]$VmmApiVersion = 'v4.0',
+    [ValidatePattern('^v4\.\d+$')] [string]$PrismApiVersion = 'v4.0'
+)
+
+begin {
+    $ErrorActionPreference = 'Stop'
+    $PcRoot = 'https://{0}:{1}/api' -f $PrismCentral, $Port
+    $VmCollection = "vmm/$VmmApiVersion/ahv/config/vms"
+    $TemplateCollection = "vmm/$VmmApiVersion/content/templates"
+    $TaskCollection = "prism/$PrismApiVersion/config/tasks"
+    $IsPS5 = $PSVersionTable.PSVersion.Major -eq 5
+    $Redactions = @()
+    $AuthHeader = $null
+    $SpecFields = @(
+        'Name', 'Template', 'Cluster', 'Subnet', 'IPAddress', 'CpuSockets', 'CoresPerSocket', 'MemoryGiB',
+        'ThreadsPerCore', 'GuestOS', 'PrefixLength', 'Gateway', 'DnsServers', 'DnsSuffix', 'TimeZone',
+        'WindowsInterfaceName', 'LinuxNetworkTool'
+    )
+    $RequiredFields = $SpecFields[0..7]
+    $InputItems = [System.Collections.Generic.List[object]]::new()
+
+    function Protect-Detail([string]$Detail) {
+        foreach ($Secret in $script:Redactions) {
+            if ($Secret) { $Detail = $Detail.Replace($Secret, '[redacted]') }
+        }
+        $Detail
+    }
+
+    function Invoke-Prism {
+        param([string]$Path, [string]$Method = 'GET', $Body, [string]$ETag, [switch]$WithHeaders)
+        $Headers = @{ Authorization = $script:AuthHeader; Accept = 'application/json' }
+        $RequestId = $null
+        if ($Method -ne 'GET') {
+            $RequestId = [guid]::NewGuid().ToString()
+            $Headers['NTNX-Request-Id'] = $RequestId
+        }
+        if ($ETag) { $Headers['If-Match'] = $ETag }
+        $Request = @{
+            Uri = "$script:PcRoot/$Path"; Method = $Method; Headers = $Headers
+            UseBasicParsing = $true; TimeoutSec = 60; MaximumRedirection = 0
+        }
+        if ($null -ne $Body) {
+            $Request.Body = $Body | ConvertTo-Json -Depth 30 -Compress
+            $Request.ContentType = 'application/json'
+        }
+        if ($SkipCertificateCheck -and -not $script:IsPS5) { $Request.SkipCertificateCheck = $true }
+        try {
+            $Response = Invoke-WebRequest @Request
+            $Json = if ($Response.Content) { $Response.Content | ConvertFrom-Json }
+        }
+        catch {
+            $Status = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode }
+            $Detail = if ($_.ErrorDetails.Message) { $_.ErrorDetails.Message } else { $_.Exception.Message }
+            if ($Body.overrideVmConfigMap.'0'.guestCustomization) {
+                # A rejected customization request can echo the answer file or its encoded payload.
+                $Detail = 'Open the Prism task or audit log using the request ID for details.'
+            }
+            throw "Prism $Method $Path failed (HTTP $Status, request ID $RequestId). $(Protect-Detail $Detail)"
+        }
+        if ($WithHeaders) {
+            return [pscustomobject]@{ Data = $Json; ETag = @($Response.Headers['ETag'])[0] }
+        }
+        $Json
+    }
+
+    function Get-V4All([string]$Path, [string]$Filter) {
+        $Page = 0
+        $Seen = 0
+        do {
+            $Query = '$page={0}&$limit=100' -f $Page
+            if ($Filter) { $Query += '&$filter=' + [uri]::EscapeDataString($Filter) }
+            $Response = Invoke-Prism -Path "${Path}?$Query"
+            $Items = @($Response.data | Where-Object { $_ })
+            $Seen += $Items.Count
+            $Items
+            $Page++
+            $Total = $Response.metadata.totalAvailableResults
+            $More = if ($null -ne $Total) { $Seen -lt $Total } else { $Items.Count -eq 100 }
+        } while ($Items.Count -gt 0 -and $More)
+    }
+
+    function Wait-PrismTask([string]$TaskId, [int]$Timeout, [switch]$SuppressDetails) {
+        if (-not $TaskId) { throw 'Prism returned no task ID. Check Prism before retrying.' }
+        $Deadline = (Get-Date).AddSeconds($Timeout)
+        do {
+            $Task = (Invoke-Prism -Path "$script:TaskCollection/$([uri]::EscapeDataString($TaskId))").data
+            Write-Verbose "Task $TaskId was $($Task.status) at $($Task.progressPercentage)%."
+            if ($Task.status -eq 'SUCCEEDED') { return $Task }
+            if ($Task.status -in 'FAILED', 'CANCELED', 'CANCELLED', 'ABORTED') {
+                $Detail = if (-not $SuppressDetails) {
+                    (@($Task.errorMessages.message) + @($Task.legacyErrorMessage) | Where-Object { $_ }) -join ' | '
+                }
+                throw "Task $TaskId ended with status $($Task.status). $(Protect-Detail $Detail)"
+            }
+            Start-Sleep -Seconds 3
+        } while ((Get-Date) -lt $Deadline)
+        throw "Timed out waiting for task $TaskId ($($Task.status)). Check Prism before retrying."
+    }
+
+    function ConvertTo-IPv4([string]$Value, [string]$Label) {
+        $Address = $null
+        $Valid = $Value -match '^(0|[1-9]\d{0,2})(\.(0|[1-9]\d{0,2})){3}$' -and
+        [ipaddress]::TryParse($Value, [ref]$Address) -and $Address.AddressFamily -eq 'InterNetwork'
+        if (-not $Valid) { throw "$Label must be a dotted-decimal IPv4 address." }
+        $Address
+    }
+
+    function Get-PositiveInteger([string]$Value, [string]$Label) {
+        $Number = 0
+        if (-not [int]::TryParse($Value, [ref]$Number) -or $Number -lt 1) {
+            throw "$Label must be a positive whole number."
+        }
+        $Number
+    }
+
+    function Test-IPv4InSubnet([ipaddress]$Address, [ipaddress]$Network, [int]$Prefix) {
+        $Mask = [uint64]4294967295 -shl (32 - $Prefix) -band [uint64]4294967295
+        $AddressBytes = $Address.GetAddressBytes()
+        $NetworkBytes = $Network.GetAddressBytes()
+        if ([BitConverter]::IsLittleEndian) {
+            [Array]::Reverse($AddressBytes)
+            [Array]::Reverse($NetworkBytes)
+        }
+        $AddressValue = [BitConverter]::ToUInt32($AddressBytes, 0) -band $Mask
+        $NetworkValue = [BitConverter]::ToUInt32($NetworkBytes, 0) -band $Mask
+        $AddressValue -eq $NetworkValue
+    }
+
+    function Find-UniqueByName($Items, [string]$Property, [string]$Name, [string]$Kind) {
+        $MatchesByName = @($Items | Where-Object { $_.$Property -eq $Name })
+        if ($MatchesByName.Count -ne 1) { throw "Expected one $Kind named '$Name'. Found $($MatchesByName.Count)." }
+        $MatchesByName[0]
+    }
+
+    function ConvertTo-Base64([string]$Text) {
+        [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Text))
+    }
+
+    function Test-HostName([string]$Value, [int]$MaxLength) {
+        $Value.Length -le $MaxLength -and $Value -match '^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$'
+    }
+
+    # Turns a hashtable, CSV row, or object into a spec with every known field as a trimmed string.
+    function ConvertTo-VmSpec($InputObject, [int]$Index, [hashtable]$UnknownNames) {
+        if ($InputObject -is [System.Collections.IDictionary]) {
+            $InputObject = New-Object -TypeName psobject -Property $InputObject
+        }
+        $Spec = [ordered]@{}
+        foreach ($Field in $script:SpecFields) { $Spec[$Field] = '' }
+        foreach ($Property in $InputObject.PSObject.Properties) {
+            $Field = $script:SpecFields | Where-Object { $_ -eq $Property.Name }
+            if (-not $Field) {
+                $UnknownNames[$Property.Name] = $true
+                continue
+            }
+            $Value = $Property.Value
+            if ($Value -is [array]) {
+                if ($Field -ne 'DnsServers') { throw "VM entry $Index has more than one value for '$Field'." }
+                $Value = $Value -join ';'
+            }
+            $Spec[$Field] = ([string]$Value).Trim()
+        }
+        foreach ($Field in $script:RequiredFields) {
+            if (-not $Spec[$Field]) { throw "VM entry $Index is missing '$Field'." }
+        }
+        [pscustomobject]$Spec
+    }
+
+    function ConvertTo-GuestCustomization($Plan, [securestring]$Password) {
+        if ($Plan.Managed) { return }
+        $IpCidr = "$($Plan.IPAddress)/$($Plan.PrefixLength)"
+        if ($Plan.GuestOS -eq 'Windows') {
+            $PlainPassword = [pscredential]::new('Administrator', $Password).GetNetworkCredential().Password
+            $EscapeXml = { param([string]$Value) [Security.SecurityElement]::Escape($Value) }
+            $Computer = & $EscapeXml $Plan.Name
+            $Adapter = & $EscapeXml $Plan.WindowsInterfaceName
+            $Timezone = & $EscapeXml $Plan.TimeZone
+            $EscapedPassword = & $EscapeXml $PlainPassword
+            $Arch = 'processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS"'
+            $DnsXml = ''
+            if ($Plan.DnsServers.Count -or $Plan.DnsSuffix) {
+                $DnsXml = "<component name=`"Microsoft-Windows-DNS-Client`" $Arch>"
+                if ($Plan.DnsSuffix) { $DnsXml += "<DNSDomain>$(& $EscapeXml $Plan.DnsSuffix)</DNSDomain>" }
+                if ($Plan.DnsServers.Count) {
+                    $DnsXml += "<Interfaces><Interface wcm:action=`"add`"><Identifier>$Adapter</Identifier><DNSServerSearchOrder>"
+                    $Index = 1
+                    foreach ($Server in $Plan.DnsServers) {
+                        $DnsXml += "<IpAddress wcm:action=`"add`" wcm:keyValue=`"$Index`">$Server</IpAddress>"
+                        $Index++
+                    }
+                    $DnsXml += '</DNSServerSearchOrder></Interface></Interfaces>'
+                }
+                $DnsXml += '</component>'
+            }
+            $Unattend = @"
+<?xml version="1.0" encoding="utf-8"?>
+<unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+  <settings pass="specialize">
+    <component name="Microsoft-Windows-Shell-Setup" $Arch>
+      <ComputerName>$Computer</ComputerName>
+      <TimeZone>$Timezone</TimeZone>
+    </component>
+    <component name="Microsoft-Windows-TCPIP" $Arch>
+      <Interfaces>
+        <Interface wcm:action="add">
+          <Ipv4Settings><DhcpEnabled>false</DhcpEnabled></Ipv4Settings>
+          <Identifier>$Adapter</Identifier>
+          <UnicastIpAddresses><IpAddress wcm:action="add" wcm:keyValue="1">$IpCidr</IpAddress></UnicastIpAddresses>
+          <Routes><Route wcm:action="add"><Identifier>1</Identifier><Metric>10</Metric><NextHopAddress>$($Plan.Gateway)</NextHopAddress><Prefix>0</Prefix></Route></Routes>
+        </Interface>
+      </Interfaces>
+    </component>
+    $DnsXml
+  </settings>
+  <settings pass="oobeSystem">
+    <component name="Microsoft-Windows-Shell-Setup" $Arch>
+      <OOBE>
+        <HideEULAPage>true</HideEULAPage>
+        <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
+        <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>
+        <ProtectYourPC>3</ProtectYourPC>
+      </OOBE>
+      <UserAccounts>
+        <AdministratorPassword><Value>$EscapedPassword</Value><PlainText>true</PlainText></AdministratorPassword>
+      </UserAccounts>
+    </component>
+  </settings>
+</unattend>
+"@
+            $null = [xml]$Unattend
+            $Encoded = ConvertTo-Base64 $Unattend
+            $script:Redactions = @($Encoded, $PlainPassword, $EscapedPassword)
+            $Sysprep = @{
+                '$objectType' = 'vmm.v4.ahv.config.Sysprep'
+                installType   = 'PREPARED'
+                sysprepScript = @{ '$objectType' = 'vmm.v4.ahv.config.Unattendxml'; value = $Encoded }
+            }
+            return @{ config = $Sysprep }
+        }
+
+        if ($Plan.LinuxNetworkTool -eq 'netplan') {
+            $Nameservers = ''
+            if ($Plan.DnsServers.Count -or $Plan.DnsSuffix) {
+                $Nameservers = "`n            nameservers:"
+                if ($Plan.DnsServers.Count) { $Nameservers += "`n              addresses: [$($Plan.DnsServers -join ', ')]" }
+                if ($Plan.DnsSuffix) { $Nameservers += "`n              search: ['$($Plan.DnsSuffix)']" }
+            }
+            $NetworkConfig = @"
+write_files:
+  - path: /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg
+    content: |
+      network: {config: disabled}
+  - path: /etc/netplan/60-static.yaml
+    permissions: '0600'
+    content: |
+      network:
+        version: 2
+        ethernets:
+          primary:
+            match: {name: 'e*'}
+            dhcp4: false
+            addresses: [$IpCidr]
+            routes:
+              - to: default
+                via: $($Plan.Gateway)$Nameservers
+runcmd:
+  - [rm, -f, /etc/netplan/50-cloud-init.yaml]
+  - [netplan, apply]
+"@
+        }
+        else {
+            $DnsArg = if ($Plan.DnsServers.Count) { " ipv4.dns '$($Plan.DnsServers -join ' ')'" }
+            $SuffixArg = if ($Plan.DnsSuffix) { " ipv4.dns-search '$($Plan.DnsSuffix)'" }
+            $NetworkConfig = @"
+runcmd:
+  - |
+    set -e
+    CON=`$(nmcli -t -f UUID,TYPE connection show --active | awk -F: '`$2=="802-3-ethernet"{print `$1; exit}')
+    if [ -z "`$CON" ]; then
+      CON=`$(nmcli -t -f UUID,TYPE connection show | awk -F: '`$2=="802-3-ethernet"{print `$1; exit}')
+    fi
+    test -n "`$CON"
+    nmcli connection modify uuid "`$CON" ipv4.method manual ipv4.addresses '$IpCidr' ipv4.gateway '$($Plan.Gateway)'$DnsArg$SuffixArg
+    nmcli connection up uuid "`$CON"
+"@
+        }
+        $Fqdn = if ($Plan.DnsSuffix) { "$($Plan.Name).$($Plan.DnsSuffix)" } else { $Plan.Name }
+        $UserData = "#cloud-config`nhostname: '$($Plan.Name)'`nfqdn: '$Fqdn'`nmanage_etc_hosts: true`n$NetworkConfig`n"
+        $CloudInit = @{
+            '$objectType'   = 'vmm.v4.ahv.config.CloudInit'
+            datasourceType  = 'CONFIG_DRIVE_V2'
+            cloudInitScript = @{
+                '$objectType' = 'vmm.v4.ahv.config.Userdata'
+                value         = ConvertTo-Base64 ($UserData -replace "`r`n", "`n")
+            }
+        }
+        @{ config = $CloudInit }
+    }
+
+    function Get-DeployedVM($Task, [string]$Name, [int]$Timeout) {
+        $Id = @($Task.entitiesAffected | Where-Object { $_.rel -like '*:vm' -and $_.extId }) |
+            Select-Object -First 1 -ExpandProperty extId
+        $Deadline = (Get-Date).AddSeconds([Math]::Min(90, $Timeout))
+        $Filter = "name eq '$($Name.Replace("'", "''"))'"
+        do {
+            if (-not $Id) {
+                $Hits = @(Get-V4All -Path $script:VmCollection -Filter $Filter | Where-Object { $_.name -eq $Name })
+                if ($Hits.Count -gt 1) { throw "Multiple VMs named '$Name' after deployment." }
+                if ($Hits.Count -eq 1) { $Id = $Hits[0].extId }
+            }
+            if ($Id) {
+                try {
+                    $Result = Invoke-Prism -Path "$script:VmCollection/$Id" -WithHeaders
+                    if ($Result.Data.data.name -ne $Name) { throw "VM $Id does not match '$Name'." }
+                    return $Result
+                }
+                catch {
+                    if ($_.Exception.Message -notlike '*(HTTP 404,*') { throw }
+                }
+            }
+            Start-Sleep -Seconds 3
+        } while ((Get-Date) -lt $Deadline)
+        throw "Deploy task succeeded but VM '$Name' did not become visible. Check Prism before retrying."
+    }
+}
+
+process {
+    if ($PSCmdlet.ParameterSetName -eq 'VM') {
+        foreach ($Item in $VM) { $InputItems.Add($Item) }
+    }
+}
+
+end {
+    if ($PSCmdlet.ParameterSetName -eq 'Single') {
+        $Single = @{}
+        foreach ($Field in $SpecFields) {
+            if ($PSBoundParameters.ContainsKey($Field)) { $Single[$Field] = $PSBoundParameters[$Field] }
+        }
+        $InputItems.Add($Single)
+    }
+    if (-not $InputItems.Count) { throw 'Supply at least one VM.' }
+
+    $UnknownNames = @{}
+    $Rows = @()
+    $Index = 0
+    foreach ($Item in $InputItems) {
+        $Index++
+        $Rows += ConvertTo-VmSpec $Item $Index $UnknownNames
+    }
+    foreach ($Unknown in $UnknownNames.Keys) { Write-Warning "Ignoring unknown VM property '$Unknown'." }
+
+    $Names = @{}
+    foreach ($Row in $Rows) {
+        if ($Row.Name.Length -gt 80) { throw "VM name '$($Row.Name)' is longer than 80 characters." }
+        if ($Names.ContainsKey($Row.Name)) { throw "Duplicate VM name '$($Row.Name)' in the input." }
+        $Names[$Row.Name] = $true
+        $null = ConvertTo-IPv4 $Row.IPAddress "IP address for $($Row.Name)"
+        $Row.CpuSockets = Get-PositiveInteger $Row.CpuSockets "CpuSockets for $($Row.Name)"
+        $Row.CoresPerSocket = Get-PositiveInteger $Row.CoresPerSocket "CoresPerSocket for $($Row.Name)"
+        $Row.MemoryGiB = Get-PositiveInteger $Row.MemoryGiB "MemoryGiB for $($Row.Name)"
+    }
+
+    if (-not $Credential) { $Credential = Get-Credential -Message 'Prism Central credentials' }
+    if (-not $Credential) { throw 'No Prism Central credentials supplied.' }
+    $PrismUser = $Credential.UserName.TrimStart('\')
+    $AuthHeader = 'Basic ' + (ConvertTo-Base64 ('{0}:{1}' -f $PrismUser, $Credential.GetNetworkCredential().Password))
+    $PreviousProtocol = [Net.ServicePointManager]::SecurityProtocol
+
+    try {
+        if ($IsPS5) {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            if ($SkipCertificateCheck) {
+                throw 'For -SkipCertificateCheck, run this script with PowerShell 7 or use a trusted Prism certificate.'
+            }
+        }
+
+        $Templates = @(Get-V4All -Path $TemplateCollection)
+        $Clusters = @(Get-V4All -Path 'clustermgmt/v4.0/config/clusters' |
+                Where-Object { $_.config.clusterFunction -notcontains 'PRISM_CENTRAL' })
+        $Subnets = @(Get-V4All -Path 'networking/v4.0/config/subnets')
+        $ExistingNames = @{}
+        Get-V4All -Path $VmCollection | ForEach-Object { $ExistingNames[$_.name] = $true }
+
+        $PlannedIps = @{}
+        $Plan = foreach ($Row in $Rows) {
+            if ($ExistingNames.ContainsKey($Row.Name)) {
+                throw "A VM named '$($Row.Name)' already exists. Remove that entry before retrying."
+            }
+            $TemplateEntity = Find-UniqueByName $Templates templateName $Row.Template 'template'
+            $ClusterEntity = Find-UniqueByName $Clusters name $Row.Cluster 'AHV cluster'
+            $EligibleSubnets = @($Subnets | Where-Object {
+                    -not $_.clusterReference -or $_.clusterReference -eq $ClusterEntity.extId
+                })
+            $SubnetEntity = Find-UniqueByName $EligibleSubnets name $Row.Subnet "subnet on cluster '$($Row.Cluster)' or unscoped"
+            $IpKey = "$($SubnetEntity.extId)/$($Row.IPAddress)"
+            if ($PlannedIps.ContainsKey($IpKey)) { throw "Duplicate IP $($Row.IPAddress) on subnet '$($Row.Subnet)' in the input." }
+            $PlannedIps[$IpKey] = $true
+
+            $Prefix = $null
+            $GatewayIp = $null
+            $DnsList = @()
+            $Ipv4Networks = @($SubnetEntity.ipConfig | ForEach-Object { $_.ipv4 } |
+                    Where-Object { $_.ipSubnet.ip.value })
+            $Managed = $Ipv4Networks.Count -gt 0
+            $NetworkInfo = @{ nicType = 'NORMAL_NIC'; subnet = @{ extId = $SubnetEntity.extId } }
+            if ($Managed) {
+                $MatchingNetworks = @($Ipv4Networks | Where-Object {
+                        $Length = $_.ipSubnet.prefixLength
+                        if ($null -eq $Length) { $Length = $_.ipSubnet.ip.prefixLength }
+                        if ($null -eq $Length) { throw "Prism returned no prefix length for subnet '$($Row.Subnet)'." }
+                        Test-IPv4InSubnet $Row.IPAddress $_.ipSubnet.ip.value $Length
+                    })
+                if ($MatchingNetworks.Count -ne 1) {
+                    throw "IP $($Row.IPAddress) must match exactly one IPv4 network on managed subnet '$($Row.Subnet)'."
+                }
+                $Ipv4 = $MatchingNetworks[0]
+                $Prefix = $Ipv4.ipSubnet.prefixLength
+                if ($null -eq $Prefix) { $Prefix = $Ipv4.ipSubnet.ip.prefixLength }
+                $GatewayIp = $Ipv4.defaultGatewayIp.value
+                $NetworkInfo.ipv4Config = @{
+                    shouldAssignIp = $true
+                    ipAddress      = @{ value = $Row.IPAddress; prefixLength = 32 }
+                }
+            }
+            else {
+                if ($Row.GuestOS -notin 'Windows', 'Linux') {
+                    throw "Set GuestOS to Windows or Linux for '$($Row.Name)' on an unmanaged subnet."
+                }
+                if ($Row.GuestOS -eq 'Windows' -and (-not (Test-HostName $Row.Name 15) -or $Row.Name -match '^\d+$')) {
+                    throw "'$($Row.Name)' is not a valid Windows computer name for Sysprep."
+                }
+                if ($Row.GuestOS -eq 'Linux' -and -not (Test-HostName $Row.Name 63)) {
+                    throw "'$($Row.Name)' is not a valid Linux hostname for cloud-init."
+                }
+                $Prefix = Get-PositiveInteger $Row.PrefixLength "PrefixLength for $($Row.Name)"
+                if ($Prefix -gt 32) { throw "PrefixLength must be 1 through 32 for '$($Row.Name)'." }
+                $GatewayIp = (ConvertTo-IPv4 $Row.Gateway "Gateway for $($Row.Name)").IPAddressToString
+                $DnsList = @($Row.DnsServers -split ';' | ForEach-Object { $_.Trim() } |
+                        Where-Object { $_ } | ForEach-Object {
+                            (ConvertTo-IPv4 $_ "DNS server for $($Row.Name)").IPAddressToString
+                        })
+                if ($Row.DnsSuffix -and $Row.DnsSuffix -notmatch '^[a-z0-9][a-z0-9.-]*$') {
+                    throw "DnsSuffix for '$($Row.Name)' must be a DNS suffix such as example.com."
+                }
+                if ($Row.GuestOS -eq 'Linux' -and $Row.LinuxNetworkTool -and
+                    $Row.LinuxNetworkTool -notin 'netplan', 'nmcli') {
+                    throw "LinuxNetworkTool for '$($Row.Name)' must be netplan or nmcli."
+                }
+            }
+            $Threads = 1
+            if ($Row.ThreadsPerCore) { $Threads = Get-PositiveInteger $Row.ThreadsPerCore "ThreadsPerCore for $($Row.Name)" }
+            $Zone = if ($Row.TimeZone) { $Row.TimeZone } else { 'Eastern Standard Time' }
+            $InterfaceName = if ($Row.WindowsInterfaceName) { $Row.WindowsInterfaceName } else { 'Ethernet' }
+            $NetworkTool = if ($Row.LinuxNetworkTool) { $Row.LinuxNetworkTool } else { 'netplan' }
+            [pscustomobject]@{
+                Name = $Row.Name; Template = $TemplateEntity.templateName; TemplateId = $TemplateEntity.extId
+                Cluster = $ClusterEntity.name; ClusterId = $ClusterEntity.extId; Subnet = $SubnetEntity.name
+                Managed = $Managed; NetworkInfo = $NetworkInfo
+                IPAddress = $Row.IPAddress; PrefixLength = $Prefix; Gateway = $GatewayIp
+                GuestOS = $Row.GuestOS; DnsServers = $DnsList; DnsSuffix = $Row.DnsSuffix
+                TimeZone = $Zone; WindowsInterfaceName = $InterfaceName; LinuxNetworkTool = $NetworkTool
+                CpuSockets = $Row.CpuSockets; CoresPerSocket = $Row.CoresPerSocket
+                ThreadsPerCore = $Threads; MemoryGiB = $Row.MemoryGiB; MemoryBytes = [long]$Row.MemoryGiB * 1GB
+            }
+        }
+
+        foreach ($Item in $Plan) {
+            $Target = '{0} on {1}/{2}, {3}, {4} socket(s) x {5} core(s) x {6} thread(s), {7} GiB' -f
+            $Item.Name, $Item.Cluster, $Item.Subnet, $Item.IPAddress, $Item.CpuSockets,
+            $Item.CoresPerSocket, $Item.ThreadsPerCore, $Item.MemoryGiB
+            $Action = if ($PowerOn) { 'Deploy, verify sizing, then power on' } else { 'Deploy and verify sizing' }
+            if (-not $PSCmdlet.ShouldProcess($Target, $Action)) { continue }
+
+            try {
+                if (-not $Item.Managed -and $Item.GuestOS -eq 'Windows') {
+                    if (-not $AdminPassword) {
+                        $AdminPassword = Read-Host -AsSecureString 'Local Administrator password for unmanaged Windows VMs'
+                    }
+                    if (-not $AdminPassword -or $AdminPassword.Length -eq 0) {
+                        throw 'An Administrator password is required for unmanaged Windows deployment.'
+                    }
+                }
+                $Override = @{
+                    name              = $Item.Name
+                    numSockets        = $Item.CpuSockets
+                    numCoresPerSocket = $Item.CoresPerSocket
+                    numThreadsPerCore = $Item.ThreadsPerCore
+                    memorySizeBytes   = $Item.MemoryBytes
+                    nics              = @(@{ networkInfo = $Item.NetworkInfo })
+                }
+                $Customization = ConvertTo-GuestCustomization $Item $AdminPassword
+                if ($Customization) { $Override.guestCustomization = $Customization }
+                $Body = @{
+                    numberOfVms         = 1
+                    clusterReference    = $Item.ClusterId
+                    overrideVmConfigMap = @{ '0' = $Override }
+                }
+                $TemplatePath = "$TemplateCollection/$($Item.TemplateId)"
+                $TemplateResponse = Invoke-Prism -Path $TemplatePath -WithHeaders
+                $Deployment = Invoke-Prism -Method POST -Path "$TemplatePath/`$actions/deploy" -Body $Body -ETag $TemplateResponse.ETag
+                Write-Verbose "Deployment task for $($Item.Name) is $($Deployment.data.extId)."
+                $Task = Wait-PrismTask $Deployment.data.extId $TimeoutSeconds -SuppressDetails:([bool]$Customization)
+                $Created = Get-DeployedVM $Task $Item.Name $TimeoutSeconds
+                $NewVm = $Created.Data.data
+
+                $SizingMatches = $NewVm.numSockets -eq $Item.CpuSockets -and
+                $NewVm.numCoresPerSocket -eq $Item.CoresPerSocket -and
+                $NewVm.numThreadsPerCore -eq $Item.ThreadsPerCore -and
+                $NewVm.memorySizeBytes -eq $Item.MemoryBytes
+                if (-not $SizingMatches) {
+                    throw ('Sizing mismatch for VM {0}. Prism returned {1} socket(s) x {2} core(s) x {3} thread(s), {4} bytes, power state {5}.' -f
+                        $NewVm.extId, $NewVm.numSockets, $NewVm.numCoresPerSocket,
+                        $NewVm.numThreadsPerCore, $NewVm.memorySizeBytes, $NewVm.powerState)
+                }
+                if ($NewVm.powerState -ne 'OFF') {
+                    throw "VM $($NewVm.extId) was '$($NewVm.powerState)' after deploy. Verified sizing but expected OFF before requesting power-on."
+                }
+                if ($PowerOn) {
+                    if (-not $Created.ETag) { throw "VM $($NewVm.extId) returned no ETag for power-on." }
+                    $Power = Invoke-Prism -Method POST -Path "$VmCollection/$($NewVm.extId)/`$actions/power-on" -ETag $Created.ETag
+                    Wait-PrismTask $Power.data.extId $TimeoutSeconds | Out-Null
+                }
+                $IpSetBy = if ($Item.Managed) { 'AHV IPAM / DHCP' } else { "$($Item.GuestOS) guest customization" }
+                [pscustomobject]@{
+                    Date = "$(Get-Date)"
+                    Name = $Item.Name; VmExtId = $NewVm.extId; Template = $Item.Template
+                    Cluster = $Item.Cluster; Subnet = $Item.Subnet
+                    IPAddress = "$($Item.IPAddress)/$($Item.PrefixLength)"; Gateway = $Item.Gateway
+                    IPSetBy = $IpSetBy
+                    CpuSockets = $NewVm.numSockets; CoresPerSocket = $NewVm.numCoresPerSocket
+                    ThreadsPerCore = $NewVm.numThreadsPerCore; MemoryGiB = $NewVm.memorySizeBytes / 1GB
+                    PoweredOn = [bool]$PowerOn
+                }
+            }
+            catch {
+                throw "Deployment stopped at '$($Item.Name)'. $(Protect-Detail $_.Exception.Message)"
+            }
+            finally {
+                $Redactions = @()
+            }
+        }
+    }
+    finally {
+        if ($IsPS5) { [Net.ServicePointManager]::SecurityProtocol = $PreviousProtocol }
+    }
+}

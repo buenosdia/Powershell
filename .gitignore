@@ -1,0 +1,39 @@
+# Migration reports & logs
+*.xlsx
+*.xls
+*.csv
+*.log
+Logs/
+logs/
+
+# Secrets, certificates & local config overrides
+.env
+.env.*
+*.pfx
+*.cer
+*.pem
+*.key
+*.secret
+*.local.psd1
+*.local.json
+secrets/
+
+# PowerShell test & packaging outputs
+TestResults/
+testResults.xml
+coverage.xml
+*.nupkg
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vs/
+*.user
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+
+# DSC compiled output (can embed credentials)
+*.mof
+*.meta.mof
