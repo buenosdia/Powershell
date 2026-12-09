@@ -85,6 +85,7 @@ dsc config test --file .\scripts\DSC\WebServer.dsc.config.yaml
 | `Restart-IisAppPool.ps1` | Recycles (or starts) an app pool and optionally checks a local URL |
 | `Install-WebServerPrerequisite.ps1` | Installs or updates to the latest: Visual C++ Redistributable v14 (x64 and x86), URL Rewrite 2.1, the ASP.NET Core Hosting Bundle (`-DotNetChannel Latest`, `LatestLts` or e.g. `10.0`) and OLE DB Driver 19. Every download must be Microsoft-signed (plus SHA512 for .NET, a pinned SHA256 for URL Rewrite) before anything installs. `-WhatIf` reports what is out of date |
 | `Remove-IisTempPermission.ps1` | Removes explicit `IIS_IUSRS` allow permissions from `C:\Windows\Temp` |
+| `Set-IISMachineKey.ps1` | Sets new ASP.NET machine keys (HMACSHA256 / AES-256) at machine level, for a site path or for given `web.config` files, after an Administrators-only backup; `-RestoreFrom` undoes it, `-ExportKeysTo` and `-ValidationKey`/`-DecryptionKey` share keys across a farm |
 
 ```powershell
 .\scripts\IIS\Get-IisSiteReport.ps1 | Format-Table
