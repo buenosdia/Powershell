@@ -1,0 +1,93 @@
+{
+  "$schema": "https://aka.ms/dsc/schemas/v3/bundled/resource/manifest.json",
+  "type": "WebServer/Prerequisites",
+  "version": "1.0.0",
+  "description": "Keeps Visual C++ (x64, x86), URL Rewrite, the ASP.NET Core Hosting Bundle and OLE DB Driver 19 installed and current, through Install-WebServerPrerequisite.ps1.",
+  "tags": ["Windows", "IIS", "prerequisites"],
+  "get": {
+    "executable": "pwsh",
+    "args": ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "./WebPrerequisitesResource.ps1", "-Operation", "get"],
+    "input": "stdin"
+  },
+  "test": {
+    "executable": "pwsh",
+    "args": ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "./WebPrerequisitesResource.ps1", "-Operation", "test"],
+    "input": "stdin",
+    "return": "state"
+  },
+  "set": {
+    "executable": "pwsh",
+    "args": ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "./WebPrerequisitesResource.ps1", "-Operation", "set", { "whatIfArg": "-WhatIf" }],
+    "input": "stdin",
+    "implementsPretest": true,
+    "return": "state",
+    "requireSecurityContext": "elevated"
+  },
+  "exitCodes": {
+    "0": "Success",
+    "1": "Error (see the error message)"
+  },
+  "schema": {
+    "embedded": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "WebServer/Prerequisites",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "packages": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "enum": ["VcRedistX64", "VcRedistX86", "UrlRewrite", "DotNetHostingBundle", "OleDbDriver19"] },
+          "description": "Packages to keep current. Default: all five."
+        },
+        "dotNetChannel": {
+          "type": "string",
+          "pattern": "^(Latest|LatestLts|\\d+\\.\\d+)$",
+          "default": "Latest",
+          "description": "Hosting Bundle channel: Latest, LatestLts, or a channel number such as 10.0."
+        },
+        "oleDbDriverUrl": {
+          "type": "string",
+          "pattern": "^(https://.*)?$",
+          "description": "HTTPS link to the OLE DB Driver 19 x64 MSI; empty reads it from Microsoft's download page."
+        },
+        "restartIis": {
+          "type": "boolean",
+          "default": true,
+          "writeOnly": true,
+          "description": "Restart IIS (WAS and W3SVC) after the Hosting Bundle is installed or updated."
+        },
+        "scriptPath": {
+          "type": "string",
+          "writeOnly": true,
+          "description": "Full path of Install-WebServerPrerequisite.ps1. Default: next to the resource script, then ..\\..\\IIS."
+        },
+        "results": {
+          "type": "array",
+          "readOnly": true,
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": { "type": "string" },
+              "installedVersion": { "type": "string" },
+              "latestVersion": { "type": "string" },
+              "upToDate": { "type": "boolean" },
+              "changed": { "type": "boolean" },
+              "rebootRequired": { "type": "boolean" }
+            }
+          }
+        },
+        "_inDesiredState": {
+          "type": ["boolean", "null"],
+          "readOnly": true
+        },
+        "_restartRequired": {
+          "type": "array",
+          "items": { "type": "object" },
+          "readOnly": true
+        }
+      }
+    }
+  }
+}

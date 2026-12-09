@@ -1,0 +1,170 @@
+#requires -Version 5.1
+
+<#
+.SYNOPSIS
+DSC v3 resource WebServer/Prerequisites: keeps the web server prerequisites (Visual C++,
+URL Rewrite, the ASP.NET Core Hosting Bundle, OLE DB Driver 19) installed and current.
+.DESCRIPTION
+dsc.exe runs this script through WebPrerequisites.dsc.resource.json; you don't normally
+run it yourself. It reads the desired state as JSON on standard input and writes the
+resulting state as one line of JSON on standard output. Messages go to standard error as
+dsc trace lines. Exit code 0 means success, 1 means failure.
+
+It is a wrapper: the work is done by Install-WebServerPrerequisite.ps1, which it looks for
+in scriptPath, then next to this script, then in ..\..\IIS (this repository's layout).
+
+Input properties: packages (default all five), dotNetChannel (default Latest),
+oleDbDriverUrl, restartIis (default true) and scriptPath. restartIis and scriptPath only
+affect set; the state echoes every given setting back.
+
+  - get   reports each package's installed and latest version (results).
+  - test  adds _inDesiredState: true when every package is at the latest version.
+  - set   installs or updates what is missing or older. It adds _restartRequired with
+          system when an installer asks for a restart, and with service W3SVC when the
+          Hosting Bundle changed and restartIis is false. With -WhatIf (dsc --what-if) it
+          reports the planned state and installs nothing.
+
+Things that may surprise you:
+  - Every operation downloads the installers to a temporary folder to read their
+    versions (the script's -WhatIf), so get and test take about a minute. A dsc set runs
+    get first, so it downloads twice.
+  - "Latest" is looked up at run time, so test turns false when Microsoft ships a newer
+    version.
+  - The work runs in a separate runspace with no console, so that "What if" messages
+    can't reach standard output and break the JSON.
+.PARAMETER Operation
+The DSC operation: get, test or set.
+.EXAMPLE
+'{"packages":["VcRedistX64","VcRedistX86"]}' | pwsh -NoProfile -File .\WebPrerequisitesResource.ps1 -Operation test
+#>
+[CmdletBinding(SupportsShouldProcess)]
+[OutputType([string])]
+param(
+    [Parameter(Mandatory)]
+    [ValidateSet('get', 'test', 'set')]
+    [string]$Operation
+)
+
+$ErrorActionPreference = 'Stop'
+
+function Write-DscTrace {
+    param(
+        [ValidateSet('error', 'warn', 'info', 'debug', 'trace')]
+        [string]$Level,
+        [string]$Message
+    )
+    [Console]::Error.WriteLine((ConvertTo-Json -InputObject @{ $Level = $Message } -Compress))
+}
+
+# The resource logic. It returns the resource state as an ordered dictionary.
+$Worker = {
+    [CmdletBinding(SupportsShouldProcess)]
+    param($Desired, [string]$Operation, [string]$ResourceRoot)
+
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'
+    $AllPackages = @('VcRedistX64', 'VcRedistX86', 'UrlRewrite', 'DotNetHostingBundle', 'OleDbDriver19')
+
+    function Get-InputValue {
+        param($InputObject, [string]$Property, $Default)
+        if ($null -ne $InputObject -and $InputObject.PSObject.Properties[$Property] -and $null -ne $InputObject.$Property) {
+            return $InputObject.$Property
+        }
+        $Default
+    }
+
+    $Packages = [string[]]@(Get-InputValue $Desired 'packages' $AllPackages)
+    $DotNetChannel = [string](Get-InputValue $Desired 'dotNetChannel' 'Latest')
+    $OleDbDriverUrl = [string](Get-InputValue $Desired 'oleDbDriverUrl' '')
+    $RestartIis = [bool](Get-InputValue $Desired 'restartIis' $true)
+    $ScriptPath = [string](Get-InputValue $Desired 'scriptPath' '')
+
+    $Candidates = if ($ScriptPath) { @($ScriptPath) } else {
+        @((Join-Path $ResourceRoot 'Install-WebServerPrerequisite.ps1'),
+            (Join-Path $ResourceRoot '..\..\IIS\Install-WebServerPrerequisite.ps1'))
+    }
+    $InstallScript = $Candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if (-not $InstallScript) {
+        throw "Install-WebServerPrerequisite.ps1 not found (looked in: $($Candidates -join '; ')). Copy it next to this resource or set scriptPath."
+    }
+
+    $Arguments = @{ Name = $Packages; DotNetChannel = $DotNetChannel }
+    if ($OleDbDriverUrl) { $Arguments.OleDbDriverUrl = $OleDbDriverUrl }
+    $ReadOnly = $Operation -ne 'set' -or -not $PSCmdlet.ShouldProcess("$($Packages -join ', ')", 'Install or update web server prerequisites')
+    if ($ReadOnly) {
+        $Arguments.WhatIf = $true
+    }
+    else {
+        $Arguments.Confirm = $false
+        if ($RestartIis) { $Arguments.RestartIis = $true }
+    }
+    Write-Verbose "Running $InstallScript$(if ($ReadOnly) { ' -WhatIf' })"
+    $Results = @(& $InstallScript @Arguments)
+
+    $Planned = $Operation -eq 'set' -and $ReadOnly
+    $State = [ordered]@{
+        packages      = $Packages
+        dotNetChannel = $DotNetChannel
+        results       = @($Results | ForEach-Object {
+                $Version = if ($Planned) { $_.LatestVersion } else { $_.Version }
+                [ordered]@{
+                    name             = $_.Name
+                    installedVersion = "$Version"
+                    latestVersion    = "$($_.LatestVersion)"
+                    upToDate         = [bool]($Planned -or $_.UpToDate)
+                    changed          = [bool]$_.Changed
+                    rebootRequired   = [bool]$_.RebootRequired
+                }
+            })
+    }
+    # Echo the other settings that were given, so dsc doesn't list them as differences.
+    foreach ($Property in 'oleDbDriverUrl', 'restartIis', 'scriptPath') {
+        if ($null -ne $Desired -and $Desired.PSObject.Properties[$Property]) { $State[$Property] = $Desired.$Property }
+    }
+
+    if ($Operation -eq 'test') {
+        $State['_inDesiredState'] = (@($Results | Where-Object { -not $_.UpToDate }).Count -eq 0)
+    }
+    elseif (-not $ReadOnly) {
+        $Restarts = @()
+        if (@($Results | Where-Object { $_.RebootRequired }).Count -gt 0) {
+            $Restarts += @{ system = [System.Environment]::MachineName }
+        }
+        if (-not $RestartIis -and @($Results | Where-Object { $_.Name -eq 'DotNetHostingBundle' -and $_.Changed }).Count -gt 0) {
+            $Restarts += @{ service = 'W3SVC' }
+        }
+        if ($Restarts.Count -gt 0) { $State['_restartRequired'] = $Restarts }
+    }
+    $State
+}
+
+$Shell = $null
+try {
+    $InputText = [Console]::In.ReadToEnd()
+    $Desired = if ([string]::IsNullOrWhiteSpace($InputText)) { $null } else { $InputText | ConvertFrom-Json }
+
+    $Shell = [powershell]::Create()
+    $null = $Shell.AddScript($Worker.ToString()).AddParameter('Desired', $Desired).AddParameter('Operation', $Operation).AddParameter('ResourceRoot', $PSScriptRoot).AddParameter('WhatIf', [bool]$WhatIfPreference)
+    $Output = $null
+    try {
+        $Output = $Shell.Invoke()
+    }
+    finally {
+        foreach ($Record in $Shell.Streams.Verbose) { Write-DscTrace -Level info -Message $Record.Message }
+        foreach ($Record in $Shell.Streams.Information) { Write-DscTrace -Level info -Message "$($Record.MessageData)" }
+        foreach ($Record in $Shell.Streams.Warning) { Write-DscTrace -Level warn -Message $Record.Message }
+        foreach ($Record in $Shell.Streams.Error) { Write-DscTrace -Level warn -Message "$Record" }
+    }
+    if (@($Output).Count -ne 1) { throw "The resource returned $(@($Output).Count) objects instead of one state." }
+    ConvertTo-Json -InputObject $Output[0] -Compress -Depth 6
+    exit 0
+}
+catch {
+    $Exception = $_.Exception
+    while ($Exception.InnerException -and $Exception -is [System.Management.Automation.MethodInvocationException]) { $Exception = $Exception.InnerException }
+    Write-DscTrace -Level error -Message $Exception.Message
+    exit 1
+}
+finally {
+    if ($Shell) { $Shell.Dispose() }
+}

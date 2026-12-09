@@ -1,0 +1,92 @@
+# WebServer.dsc.config.yaml - DSC v3 configuration document
+#
+# What it does
+#   Builds a web server from the DSC v3 pieces, in order:
+#     1. IIS features         IisFeatures.dsc.config.yaml
+#     2. No restart pending   WebServer/PendingRestart; set stops here while Windows waits
+#                             for a restart
+#     3. Prerequisites        WebPrerequisites.dsc.config.yaml
+#   Step 2 matters because installing features often leaves a restart pending, and
+#   installers (the Hosting Bundle, VC++) can fail or half-install until it happens.
+#
+# Restarts
+#   DSC itself never restarts the machine. When a restart is pending, set stops at step 2
+#   with an error saying so; restart the server and run set again (step 1 then reports no
+#   change and step 3 runs). With allowRestart true, step 2 schedules the restart itself,
+#   restartDelaySeconds later, then stops the same way. Nothing runs set again after the
+#   restart. A restart that was pending before you started (pending file renames count)
+#   stops set too.
+#
+# What it needs
+#   Everything both pieces need (see their headers), with IisFeatures.dsc.config.yaml and
+#   WebPrerequisites.dsc.config.yaml in the same folder as this file, and the Resources
+#   folder (with PendingRestart.dsc.resource.json) on PATH or DSC_RESOURCE_PATH.
+#   Each piece can still be run on its own.
+#
+# Surprises
+#   - test reports step 2 as not in desired state while a restart is pending, even
+#     when everything else is installed.
+#   - dsc 3.3 can't run this document with --what-if (Microsoft.DSC/Include doesn't
+#     support it). For a plan, run --what-if on each piece.
+#   - dsc 3.3 rejects a one-item array as a parameter value ("is not an array") and
+#     reads a parameter set either all plain or all wrapped as { value: ... }. In the
+#     iisFeatures and webPrerequisites sections, wrap every value, as in the example.
+#   - A scheduled restart can be cancelled on the server with: shutdown /a
+#
+# How to run (elevated, from this folder)
+#   dsc config test --file ./WebServer.dsc.config.yaml
+#   dsc config set  --file ./IisFeatures.dsc.config.yaml --what-if         # plan, per piece
+#   dsc config set  --file ./WebPrerequisites.dsc.config.yaml --what-if
+#   dsc config --parameters-file ./my.parameters.yaml set --file ./WebServer.dsc.config.yaml
+#
+# Example parameters file (YAML). iisFeatures and webPrerequisites take the parameters
+# of that piece; anything left out keeps the piece's default:
+#   parameters:
+#     allowRestart: true
+#     iisFeatures:
+#       net35SourcePaths: { value: [ 'D:\sources\sxs' ] }
+#       includeManagementTools: { value: false }
+#     webPrerequisites:
+#       dotNetChannel: { value: LatestLts }
+$schema: https://aka.ms/dsc/schemas/v3/bundled/config/document.json
+directives:
+  securityContext: elevated
+parameters:
+  iisFeatures:
+    type: object
+    defaultValue: {}
+    description: Parameters for IisFeatures.dsc.config.yaml (for example net35SourcePaths, includeManagementTools).
+  webPrerequisites:
+    type: object
+    defaultValue: {}
+    description: Parameters for WebPrerequisites.dsc.config.yaml (for example packages, dotNetChannel, restartIis).
+  allowRestart:
+    type: bool
+    defaultValue: false
+    description: When a restart is pending after the IIS features, schedule it (set still stops; run it again afterwards).
+  restartDelaySeconds:
+    type: int
+    defaultValue: 60
+    minValue: 0
+    maxValue: 3600
+    description: Seconds between scheduling the restart and Windows restarting.
+resources:
+  - name: IIS features
+    type: Microsoft.DSC/Include
+    properties:
+      configurationFile: IisFeatures.dsc.config.yaml
+      parametersContent: "[string(createObject('parameters', parameters('iisFeatures')))]"
+  - name: No restart pending
+    type: WebServer/PendingRestart
+    dependsOn:
+      - "[resourceId('Microsoft.DSC/Include', 'IIS features')]"
+    properties:
+      allowRestart: "[parameters('allowRestart')]"
+      restartDelaySeconds: "[parameters('restartDelaySeconds')]"
+  - name: Web server prerequisites
+    type: Microsoft.DSC/Include
+    dependsOn:
+      - "[resourceId('WebServer/PendingRestart', 'No restart pending')]"
+    properties:
+      configurationFile: WebPrerequisites.dsc.config.yaml
+      parametersContent: "[string(createObject('parameters', parameters('webPrerequisites')))]"

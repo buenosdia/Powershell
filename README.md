@@ -45,10 +45,33 @@ Scripts that change systems support `-WhatIf` and `-Confirm`. Run with `-WhatIf`
 
 `WebServerDsc.ps1` defines `Configuration WebServerDsc`, which builds an IIS web server: Windows features, verified package installs (HTTPS + SHA256), web root and share permissions, ASP and MSDTC settings. Secure defaults; each relaxation is an explicit parameter. It needs the WebAdministrationDsc, ComputerManagementDsc and cNtfsAccessControl modules; see the file's help for compiling and applying it. Compiled `.mof` files can contain credentials and are excluded from git.
 
-`IisFeatures.dsc.config.yaml` is the first piece of a move to **DSC v3** (`dsc.exe`, PowerShell 7 era): it installs the same IIS and .NET features using DISM feature names. It needs dsc.exe 3.3+ installed from the GitHub zip release (the MSIX/winget package can't run the DISM resource), and a `sources\sxs` path for .NET 3.5. Preview it first:
+`IisFeatures.dsc.config.yaml` is the first piece of a move to **DSC v3** (`dsc.exe`, PowerShell 7 era): it installs the same IIS and .NET features using DISM feature names. .NET 3.5 needs a `sources\sxs` path from the matching Server ISO (or `limitAccess: false` to allow Windows Update).
+
+| Script | What it does |
+|---|---|
+| `Install-DscV3.ps1` | Installs or updates dsc.exe from the GitHub release zip (latest stable, or `-Version`), refusing any download whose SHA256 doesn't match. `-Path` and `-Sha256` for offline servers. winget isn't used: its MSIX build can't run the DISM resources |
+| `Uninstall-DscV3.ps1` | Removes dsc.exe and its PATH entry |
+
+`WebPrerequisites.dsc.config.yaml` keeps the web server prerequisites current by running `Install-WebServerPrerequisite.ps1`. `test` turns false when Microsoft ships an update; `set` installs it.
+
+Both documents use custom DSC v3 resources in `scripts/DSC/Resources/` (PowerShell 7 scripts with a `.dsc.resource.json` manifest each). Their `test` is accurate, and `set` reports a needed restart in dsc's `restartRequired` metadata. dsc finds them through `PATH`:
+
+| Resource | What it does |
+|---|---|
+| `WebServer/IisFeatures` | Installs Windows optional features by DISM name in one call; reports `notInstalled` and `unknown` names. Never removes a feature |
+| `WebServer/Prerequisites` | Wraps `Install-WebServerPrerequisite.ps1`, which it finds next to itself or in `..\..\IIS` (or `scriptPath`) |
+| `WebServer/PendingRestart` | Gate: `test` is false while Windows waits for a restart; `set` stops the configuration there and, with `allowRestart`, schedules the restart first |
+
+To use them on a server, copy `scripts/DSC/Resources` (and `scripts/IIS/Install-WebServerPrerequisite.ps1` next to it) and add that folder to the machine `PATH`. Keep it out of the dsc.exe folder, which `Install-DscV3.ps1` replaces on update.
+
+`WebServer.dsc.config.yaml` runs the pieces in order: IIS features, then the restart gate, then the prerequisites. When a restart is pending, `set` stops at the gate; restart (or pass `allowRestart: true` to let it schedule the restart) and run `set` again. dsc 3.3 can't run it with `--what-if`; plan with each piece instead.
 
 ```powershell
+.\scripts\DSC\Install-DscV3.ps1 -WhatIf
+dsc config test --file .\scripts\DSC\IisFeatures.dsc.config.yaml
 dsc config set --file .\scripts\DSC\IisFeatures.dsc.config.yaml --what-if
+dsc config test --file .\scripts\DSC\WebPrerequisites.dsc.config.yaml
+dsc config test --file .\scripts\DSC\WebServer.dsc.config.yaml
 ```
 
 ## IIS
@@ -60,6 +83,7 @@ dsc config set --file .\scripts\DSC\IisFeatures.dsc.config.yaml --what-if
 | `Get-IisEventReport.ps1` | ASP.NET, WAS, Schannel, HTTP.sys and W3SVC events |
 | `Set-IisConfiguration.ps1` | Site/app pool state, bindings, binding certificates, properties, iisreset. All checks run before anything is changed |
 | `Restart-IisAppPool.ps1` | Recycles (or starts) an app pool and optionally checks a local URL |
+| `Install-WebServerPrerequisite.ps1` | Installs or updates to the latest: Visual C++ Redistributable v14 (x64 and x86), URL Rewrite 2.1, the ASP.NET Core Hosting Bundle (`-DotNetChannel Latest`, `LatestLts` or e.g. `10.0`) and OLE DB Driver 19. Every download must be Microsoft-signed (plus SHA512 for .NET, a pinned SHA256 for URL Rewrite) before anything installs. `-WhatIf` reports what is out of date |
 | `Remove-IisTempPermission.ps1` | Removes explicit `IIS_IUSRS` allow permissions from `C:\Windows\Temp` |
 
 ```powershell

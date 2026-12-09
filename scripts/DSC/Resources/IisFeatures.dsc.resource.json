@@ -1,0 +1,87 @@
+{
+  "$schema": "https://aka.ms/dsc/schemas/v3/bundled/resource/manifest.json",
+  "type": "WebServer/IisFeatures",
+  "version": "1.0.0",
+  "description": "Installs Windows optional features (DISM names) such as the IIS role, .NET 3.5 and WCF. Never removes a feature.",
+  "tags": ["Windows", "IIS", "DISM", "features"],
+  "get": {
+    "executable": "pwsh",
+    "args": ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "./IisFeaturesResource.ps1", "-Operation", "get"],
+    "input": "stdin",
+    "requireSecurityContext": "elevated"
+  },
+  "test": {
+    "executable": "pwsh",
+    "args": ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "./IisFeaturesResource.ps1", "-Operation", "test"],
+    "input": "stdin",
+    "return": "state"
+  },
+  "set": {
+    "executable": "pwsh",
+    "args": ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "./IisFeaturesResource.ps1", "-Operation", "set", { "whatIfArg": "-WhatIf" }],
+    "input": "stdin",
+    "implementsPretest": true,
+    "return": "state",
+    "requireSecurityContext": "elevated"
+  },
+  "exitCodes": {
+    "0": "Success",
+    "1": "Error (see the error message)"
+  },
+  "schema": {
+    "embedded": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "WebServer/IisFeatures",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["features"],
+      "properties": {
+        "features": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 },
+          "description": "DISM names of the features to install, e.g. IIS-WebServerRole, NetFx3."
+        },
+        "sourcePaths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "writeOnly": true,
+          "description": "Local folders with feature payloads, e.g. a mounted Server ISO's sources\\sxs (needed for NetFx3 without Windows Update)."
+        },
+        "limitAccess": {
+          "type": "boolean",
+          "default": true,
+          "writeOnly": true,
+          "description": "Do not let DISM download payloads from Windows Update / WSUS."
+        },
+        "enableAll": {
+          "type": "boolean",
+          "default": true,
+          "writeOnly": true,
+          "description": "Also enable the parent features each feature depends on."
+        },
+        "notInstalled": {
+          "type": "array",
+          "items": { "type": "string" },
+          "readOnly": true,
+          "description": "Requested features that are not installed."
+        },
+        "unknown": {
+          "type": "array",
+          "items": { "type": "string" },
+          "readOnly": true,
+          "description": "Requested names that DISM does not know."
+        },
+        "_inDesiredState": {
+          "type": ["boolean", "null"],
+          "readOnly": true
+        },
+        "_restartRequired": {
+          "type": "array",
+          "items": { "type": "object" },
+          "readOnly": true
+        }
+      }
+    }
+  }
+}

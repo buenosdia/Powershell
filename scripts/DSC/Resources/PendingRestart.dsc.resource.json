@@ -1,0 +1,69 @@
+{
+  "$schema": "https://aka.ms/dsc/schemas/v3/bundled/resource/manifest.json",
+  "type": "WebServer/PendingRestart",
+  "version": "1.0.0",
+  "description": "Gate that stops a configuration while Windows waits for a restart; can schedule the restart.",
+  "tags": ["Windows", "restart", "reboot"],
+  "get": {
+    "executable": "pwsh",
+    "args": ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "./PendingRestartResource.ps1", "-Operation", "get"],
+    "input": "stdin"
+  },
+  "test": {
+    "executable": "pwsh",
+    "args": ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "./PendingRestartResource.ps1", "-Operation", "test"],
+    "input": "stdin",
+    "return": "state"
+  },
+  "set": {
+    "executable": "pwsh",
+    "args": ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "./PendingRestartResource.ps1", "-Operation", "set", { "whatIfArg": "-WhatIf" }],
+    "input": "stdin",
+    "implementsPretest": true,
+    "return": "state",
+    "requireSecurityContext": "elevated"
+  },
+  "exitCodes": {
+    "0": "Success",
+    "1": "Error, or a restart is pending (see the error message)"
+  },
+  "schema": {
+    "embedded": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "WebServer/PendingRestart",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowRestart": {
+          "type": "boolean",
+          "default": false,
+          "writeOnly": true,
+          "description": "When a restart is pending, set schedules it (and still stops the configuration)."
+        },
+        "restartDelaySeconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3600,
+          "default": 60,
+          "writeOnly": true,
+          "description": "Seconds between set scheduling the restart and Windows restarting."
+        },
+        "restartPending": {
+          "type": "boolean",
+          "readOnly": true,
+          "description": "True when Windows is waiting for a restart."
+        },
+        "reasons": {
+          "type": "array",
+          "items": { "type": "string" },
+          "readOnly": true,
+          "description": "Why a restart is pending."
+        },
+        "_inDesiredState": {
+          "type": ["boolean", "null"],
+          "readOnly": true
+        }
+      }
+    }
+  }
+}

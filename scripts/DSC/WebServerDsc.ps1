@@ -1,4 +1,5 @@
 #requires -Version 5.1
+
 <#
 .SYNOPSIS
 DSC configuration that builds an IIS web server with hardened defaults.
@@ -11,10 +12,10 @@ The configuration:
   - installs the Windows features in -WindowsFeature
   - removes the Default Web Site and the default application pools
   - sets server-wide IIS W3C logging (with an X-Forwarded-For custom field)
-  - installs the packages in -Package (MSI or EXE, SHA256-verified) and, optionally,
-    a custom culture installer that supports a silent install
+  - installs the packages in -Package (MSI or EXE, SHA256-verified)
   - creates the web root, shares it and grants NTFS rights
-  - turns classic ASP debugging, browser error output and parent paths OFF
+  - if Web-ASP is in -WindowsFeature (it isn't by default), turns classic ASP debugging,
+    browser error output and parent paths OFF
   - sets MSDTC network security (Mutual authentication, no inbound/outbound)
 
 Every insecure setting of the original build is off by default and has a parameter
@@ -51,12 +52,6 @@ Packages to install. Each entry is a hashtable with these keys:
   Type            Msi or Exe. Inferred from the extension when omitted.
   Arguments       Extra msiexec properties (Msi) or silent switches (Exe; required).
   SuccessExitCode Extra exit codes that mean success (0, 3010, 1641 always do).
-.PARAMETER CustomCultureName
-Culture name the custom culture installer registers (checked under
-HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CustomLocale), e.g. ht.
-.PARAMETER CustomCultureInstallerPath
-Local/UNC path of a custom culture installer EXE. Skipped when empty. It must
-support an unattended install; give the switches in -CustomCultureInstallerArguments.
 .PARAMETER WebRootPath
 Folder that is shared and receives the NTFS rights (the parent of the site folders).
 .PARAMETER SiteFolder
@@ -76,6 +71,7 @@ Folders, relative to -WebRootPath, where -WritableFolderPrincipal gets Modify
 .PARAMETER EnableAspParentPaths
 Each -EnableAsp* switch turns the matching server-wide classic ASP setting on.
 They are off by default; enable them only on servers whose applications need them.
+They need Web-ASP in -WindowsFeature.
 .PARAMETER DtcAuthenticationLevel
 MSDTC network authentication: Mutual (default), Incoming or NoAuth.
 .EXAMPLE
@@ -85,7 +81,7 @@ $Packages = @(
        Path = 'https://download.microsoft.com/download/1/2/8/128E2E22-C1B9-44A4-BE2A-5859ED1D4592/rewrite_amd64_en-US.msi'
        Sha256 = '<SHA256 of the vetted file>' }
     @{ Name = 'VcRedistX64'; DisplayName = '^Microsoft Visual C\+\+ (2015-20\d\d|v14) Redistributable \(x64\)'
-       Path = 'https://aka.ms/vs/17/release/vc_redist.x64.exe'; Type = 'Exe'
+       Path = 'https://aka.ms/vc14/vc_redist.x64.exe'; Type = 'Exe'
        Arguments = '/install /quiet /norestart'; SuccessExitCode = 1638
        Sha256 = '<SHA256 of the vetted file>' }
 )
@@ -141,13 +137,13 @@ Configuration WebServerDsc {
             'NET-WCF-Services45', 'NET-WCF-HTTP-Activation45', 'NET-WCF-TCP-PortSharing45',
             'WAS-Process-Model', 'WAS-NET-Environment', 'WAS-Config-APIs',
             'RSAT-SNMP', 'SNMP-WMI-Provider', 'Web-Server', 'Web-WebServer', 'Web-Common-Http',
-            'Web-Default-Doc', 'Web-Dir-Browsing', 'Web-Http-Errors', 'Web-Static-Content',
+            'Web-Default-Doc', 'Web-Http-Errors', 'Web-Static-Content',
             'Web-Http-Redirect', 'Web-Health', 'Web-Http-Logging', 'Web-Custom-Logging',
             'Web-Log-Libraries', 'Web-Request-Monitor', 'Web-Http-Tracing', 'Web-Performance',
             'Web-Stat-Compression', 'Web-Dyn-Compression', 'Web-Security', 'Web-Filtering',
             'Web-Basic-Auth', 'Web-IP-Security', 'Web-Url-Auth', 'Web-App-Dev', 'Web-Net-Ext',
-            'Web-Net-Ext45', 'Web-ASP', 'Web-Asp-Net', 'Web-Asp-Net45', 'Web-ISAPI-Ext',
-            'Web-ISAPI-Filter', 'Web-Includes', 'Web-Mgmt-Tools', 'Web-Mgmt-Console',
+            'Web-Net-Ext45', 'Web-Asp-Net', 'Web-Asp-Net45', 'Web-ISAPI-Ext',
+            'Web-ISAPI-Filter', 'Web-Includes', 'Web-WebSockets', 'Web-Mgmt-Tools', 'Web-Mgmt-Console',
             'Web-Mgmt-Compat', 'Web-Metabase', 'Web-Lgcy-Mgmt-Console', 'Web-Lgcy-Scripting',
             'Web-WMI', 'Web-Scripting-Tools', 'Web-Mgmt-Service'
         ),
@@ -161,16 +157,6 @@ Configuration WebServerDsc {
         [string]$IisLogPath = 'D:\LogFiles',
 
         [hashtable[]]$Package,
-
-        [ValidatePattern('^[A-Za-z0-9-]*$')]
-        [string]$CustomCultureName,
-
-        [string]$CustomCultureInstallerPath,
-
-        [string]$CustomCultureInstallerArguments,
-
-        [ValidatePattern('^([0-9A-Fa-f]{64})?$')]
-        [string]$CustomCultureInstallerSha256,
 
         [ValidatePattern('^[A-Za-z]:\\')]
         [string]$WebRootPath = 'E:\wwwroot',
@@ -237,8 +223,9 @@ Configuration WebServerDsc {
         }
     }
 
-    if ($CustomCultureInstallerPath -and (-not $CustomCultureName -or -not $CustomCultureInstallerArguments)) {
-        throw '-CustomCultureInstallerPath requires -CustomCultureName and -CustomCultureInstallerArguments (silent install switches).'
+    if (($EnableAspParentPaths -or $EnableAspClientDebug -or $EnableAspServerDebugging -or $EnableAspScriptErrorsToBrowser) -and
+        $WindowsFeature -notcontains 'Web-ASP') {
+        throw "The -EnableAsp* switches need 'Web-ASP' in -WindowsFeature."
     }
 
     $PackageNames = @()
@@ -462,45 +449,6 @@ Configuration WebServerDsc {
                     }
                 }
                 DependsOn  = '[File]PreReqFolder', '[File]InstallLogFolder'
-            }
-        }
-
-        # ---- Optional custom culture installer (must support a silent install) ----
-        if ($CustomCultureInstallerPath) {
-            $CultureName = $CustomCultureName
-            $CultureInstaller = $CustomCultureInstallerPath
-            $CultureArguments = $CustomCultureInstallerArguments
-            $CultureSha256 = $CustomCultureInstallerSha256.ToUpperInvariant()
-
-            Script CustomCulture {
-                GetScript  = {
-                    $Name = $using:CultureName
-                    $Value = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CustomLocale' -Name $Name -ErrorAction SilentlyContinue
-                    @{ Result = [string]($Value.$Name) }
-                }
-                TestScript = {
-                    $Name = $using:CultureName
-                    $Value = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CustomLocale' -Name $Name -ErrorAction SilentlyContinue
-                    [bool]($Value.$Name)
-                }
-                SetScript  = {
-                    $ErrorActionPreference = 'Stop'
-                    $Installer = $using:CultureInstaller
-                    if ($using:CultureSha256) {
-                        $ActualHash = (Get-FileHash -LiteralPath $Installer -Algorithm SHA256).Hash
-                        if ($ActualHash -ne $using:CultureSha256) {
-                            throw "Custom culture installer '$Installer' has SHA256 $ActualHash, expected $($using:CultureSha256). Not installing."
-                        }
-                    }
-                    $Process = Start-Process -FilePath $Installer -ArgumentList $using:CultureArguments -Wait -PassThru
-                    if ($Process.ExitCode -eq 1618) {
-                        throw 'Custom culture installer: another installation is in progress (exit code 1618). It will be retried at the next consistency check.'
-                    }
-                    if ($Process.ExitCode -ne 0 -and $Process.ExitCode -ne 3010) {
-                        throw "Custom culture installer '$Installer' failed with exit code $($Process.ExitCode)."
-                    }
-                }
-                DependsOn  = '[File]WorkingFiles'
             }
         }
 
