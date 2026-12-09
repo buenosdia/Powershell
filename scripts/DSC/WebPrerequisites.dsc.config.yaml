@@ -3,8 +3,8 @@
 # What it does
 #   Keeps the web server prerequisites installed and up to date: Visual C++
 #   Redistributable v14 (x64 and x86), IIS URL Rewrite 2.1, the ASP.NET Core Hosting
-#   Bundle (latest release of the chosen .NET channel) and Microsoft OLE DB Driver 19 for
-#   SQL Server.
+#   Bundle (latest release of the chosen .NET channel, by default the newest long-term
+#   support one) and Microsoft OLE DB Driver 19 for SQL Server.
 #   It is the "WebPrerequisites" piece of splitting WebServerDsc.ps1 into
 #   DSC v3 documents. Apply IisFeatures.dsc.config.yaml first: URL Rewrite and the Hosting
 #   Bundle need IIS.
@@ -16,13 +16,18 @@
 #     test  is true when every package is at the latest version;
 #     set   installs or updates what is missing or older, and reports _restartRequired
 #           when an installer asks for a restart (dsc shows it in its metadata).
-#   The script verifies every download (Microsoft signature, plus SHA512 for .NET) before
-#   installing anything. "Latest" is looked up at run time, so test turns false when
-#   Microsoft ships an update, and the next set installs it.
+#   The script verifies every installer (Microsoft signature, plus SHA512 for a downloaded
+#   Hosting Bundle) before installing anything. The latest version is looked up at run
+#   time, so test turns false when Microsoft ships an update, and the next set installs it.
 #
 # What it needs
-#   - dsc.exe 3.3 or later (Install-DscV3.ps1), PowerShell 7 (pwsh), an elevated session,
-#     x64, internet access to Microsoft download sites.
+#   - dsc.exe 3.3 or later (Install-DscV3.ps1), PowerShell 7 (pwsh), an elevated session
+#     for set, x64.
+#   - Internet access to Microsoft's download sites (through proxy if you set it), or
+#     sourcePath: a folder on the target that already holds the installers, named
+#     vc_redist.x64.exe, vc_redist.x86.exe, rewrite_amd64_en-US.msi,
+#     dotnet-hosting-<version>-win.exe and msoledbsql.msi. With sourcePath nothing is
+#     downloaded, and "latest" means the version of the file in that folder.
 #   - The Resources folder copied to the target with its folder on PATH (or in
 #     DSC_RESOURCE_PATH), and Install-WebServerPrerequisite.ps1 copied next to the
 #     resource script (or ..\..\IIS from it, as in this repository, or give scriptPath).
@@ -31,19 +36,31 @@
 #   - get and test download the installers to a temporary folder to read their versions
 #     (about 180 MB), then delete them. A set runs get first, so it downloads twice.
 #   - After the Hosting Bundle changes, IIS must restart to load it: restartIis does that.
-#     With restartIis false, set reports _restartRequired for the W3SVC service instead.
+#     With restartIis false, or when the restart fails, set reports _restartRequired for
+#     the W3SVC service instead.
+#   - dotNetChannel Latest follows every new major .NET version: the day Microsoft ships
+#     one, set installs it next to the old one and stops updating the old channel.
+#     LatestLts (the default) does the same, but only for long-term support versions.
+#     Give a channel number such as 10.0 to stay on one version, or several ([ '10.0',
+#     '11.0' ]) to keep each one patched; each channel gets its own entry in results.
+#     Removing a channel from the list doesn't uninstall it.
+#   - On a server without IIS, test reports URL Rewrite and the Hosting Bundle as not up to
+#     date (with a warning); set fails until IIS is installed.
+#   - Installer logs stay in logPath (default: WebServerPrerequisite-Logs in the temp
+#     folder of the account running dsc); installer errors name the log file.
 #
 # How to run (elevated)
 #   dsc config test --file ./WebPrerequisites.dsc.config.yaml
 #   dsc config set  --file ./WebPrerequisites.dsc.config.yaml --what-if    # plan only
 #   dsc config --parameters-file ./my.parameters.yaml set --file ./WebPrerequisites.dsc.config.yaml
 #
-# Example parameters file (YAML). dsc 3.3 rejects a plain one-item array such as
-# packages: [ UrlRewrite ]; then wrap every value: packages: { value: [ UrlRewrite ] },
-# dotNetChannel: { value: LatestLts }, and so on.
+# Example parameters file (YAML). dotNetChannel is a list. dsc 3.3 rejects a plain
+# one-item list such as dotNetChannel: [ '10.0' ]; then wrap every value:
+# dotNetChannel: { value: [ '10.0' ] }, restartIis: { value: false }, and so on.
 #   parameters:
-#     dotNetChannel: LatestLts
+#     dotNetChannel: [ '10.0', '11.0' ]
 #     restartIis: false
+#     sourcePath: D:\Installers
 $schema: https://aka.ms/dsc/schemas/v3/bundled/config/document.json
 directives:
   securityContext: elevated
@@ -54,13 +71,25 @@ parameters:
     defaultValue: [ VcRedistX64, VcRedistX86, UrlRewrite, DotNetHostingBundle, OleDbDriver19 ]
     description: Packages to keep current (VcRedistX64, VcRedistX86, UrlRewrite, DotNetHostingBundle, OleDbDriver19).
   dotNetChannel:
-    type: string
-    defaultValue: Latest
-    description: Hosting Bundle channel - Latest, LatestLts, or a channel number such as 10.0.
+    type: array
+    defaultValue: [ LatestLts ]
+    description: Hosting Bundle channels, kept side by side - LatestLts, Latest (moves to each new major version), or channel numbers such as 10.0 and 11.0.
   oleDbDriverUrl:
     type: string
     defaultValue: ''
     description: Optional HTTPS link to the OLE DB Driver 19 x64 MSI; empty reads it from Microsoft's download page.
+  sourcePath:
+    type: string
+    defaultValue: ''
+    description: Folder on the target that already holds the installers (no internet access needed); empty downloads them.
+  proxy:
+    type: string
+    defaultValue: ''
+    description: Optional proxy server for the downloads, such as http://proxy.example.com:8080.
+  logPath:
+    type: string
+    defaultValue: ''
+    description: Folder for the installer logs; empty uses WebServerPrerequisite-Logs in the temp folder.
   restartIis:
     type: bool
     defaultValue: true
@@ -76,5 +105,8 @@ resources:
       packages: "[parameters('packages')]"
       dotNetChannel: "[parameters('dotNetChannel')]"
       oleDbDriverUrl: "[parameters('oleDbDriverUrl')]"
+      sourcePath: "[parameters('sourcePath')]"
+      proxy: "[parameters('proxy')]"
+      logPath: "[parameters('logPath')]"
       restartIis: "[parameters('restartIis')]"
       scriptPath: "[parameters('scriptPath')]"

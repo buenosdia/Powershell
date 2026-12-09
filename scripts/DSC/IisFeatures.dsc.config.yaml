@@ -35,6 +35,10 @@
 #     IIS-NetFxExtensibility and IIS-ASPNET need NetFx3, so they pull in .NET 3.5 even
 #     when installNet35 is false.
 #   - A feature name DISM does not know is listed in "unknown", and set refuses to run.
+#     Case doesn't matter in names.
+#   - With the defaults (installNet35 true, no net35SourcePaths, limitAccess true) set
+#     stops at once on a server whose .NET 3.5 files were removed, and says what to give.
+#     It also stops when a net35SourcePaths folder doesn't exist on the target.
 #   - Some features need a restart: set returns _restartRequired and dsc reports it in
 #     its metadata. DSC does not restart.
 #

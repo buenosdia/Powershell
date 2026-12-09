@@ -1,0 +1,71 @@
+# Chrome.dsc.config.yaml - DSC v3 configuration document
+#
+# What it does
+#   Ensures Google Chrome (64-bit Enterprise MSI) is installed (and optionally kept up to
+#   date) or removed on the target machine.
+#
+# How it works
+#   Uses the WebServer/Application resource (scripts/DSC/Resources), which runs
+#   Install-Chrome.ps1 or Uninstall-Chrome.ps1 from scripts/Applications:
+#     get   reports the installed version and the latest version;
+#     test  is true when Chrome matches ensure (and is not older than the latest version
+#           when keepUpdated is true);
+#     set   installs/upgrades or uninstalls Chrome. When Windows needs a restart afterwards,
+#           dsc reports it in metadata.Microsoft.DSC.restartRequired.
+#
+# What it needs
+#   - dsc.exe 3.3 or later (Install-DscV3.ps1), PowerShell 7, an elevated session and x64
+#     Windows.
+#   - The resource folder (scripts/DSC/Resources) on the dsc search path: add it to PATH or
+#     DSC_RESOURCE_PATH.
+#   - Install-Chrome.ps1 and Uninstall-Chrome.ps1 in scriptsPath, next to the resource
+#     script, or in ..\..\Applications from it (this repository's layout). The scripts run
+#     elevated, so that folder must be writable by administrators only: a folder under
+#     C:\Program Files is, one under C:\ProgramData is not.
+#   - HTTPS access to Google's version API and MSI download (or proxy). When the version
+#     lookup fails, test reports an installed Chrome as compliant, with a warning.
+#
+# Limits
+#   - Google can publish the MSI one build behind its version API. Until it catches up,
+#     test with keepUpdated stays false and set changes nothing (changed: false).
+#
+# How to run (elevated)
+#   dsc config --parameters-file ./my.parameters.yaml test --file ./Chrome.dsc.config.yaml
+#   dsc config --parameters-file ./my.parameters.yaml set  --file ./Chrome.dsc.config.yaml
+#
+# Example parameters file (YAML):
+#   parameters:
+#     scriptsPath: 'C:\Program Files\AppScripts'
+#     ensure: Present
+#     keepUpdated: true
+#     proxy: 'http://proxy.example.com:8080'
+$schema: https://aka.ms/dsc/schemas/v3/bundled/config/document.json
+directives:
+  securityContext: elevated
+parameters:
+  scriptsPath:
+    type: string
+    defaultValue: ''
+    description: Folder on the target containing Install-Chrome.ps1 and Uninstall-Chrome.ps1. It must not be user-writable. Empty looks next to the resource, then in ..\..\Applications.
+  ensure:
+    type: string
+    defaultValue: Present
+    allowedValues: [ Present, Absent ]
+    description: Desired state of Google Chrome (Present or Absent).
+  keepUpdated:
+    type: bool
+    defaultValue: false
+    description: When ensure is Present and keepUpdated is true, test fails on older versions and set upgrades them.
+  proxy:
+    type: string
+    defaultValue: ''
+    description: Proxy server for the version lookup and the download. Empty connects directly.
+resources:
+  - name: Google Chrome
+    type: WebServer/Application
+    properties:
+      name: Chrome
+      ensure: "[parameters('ensure')]"
+      keepUpdated: "[parameters('keepUpdated')]"
+      scriptsPath: "[parameters('scriptsPath')]"
+      proxy: "[parameters('proxy')]"

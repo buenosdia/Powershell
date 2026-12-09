@@ -1,0 +1,141 @@
+{
+  "$schema": "https://aka.ms/dsc/schemas/v3/bundled/resource/manifest.json",
+  "type": "WebServer/Application",
+  "version": "1.0.0",
+  "description": "Keeps Chrome, Firefox, Notepad++ or SSMS installed (optionally current) or removed, through the Install-/Uninstall- scripts in scripts/Applications.",
+  "tags": ["Windows", "application", "software"],
+  "get": {
+    "executable": "pwsh",
+    "args": ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "./ApplicationResource.ps1", "-Operation", "get"],
+    "input": "stdin"
+  },
+  "test": {
+    "executable": "pwsh",
+    "args": ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "./ApplicationResource.ps1", "-Operation", "test"],
+    "input": "stdin",
+    "return": "state"
+  },
+  "set": {
+    "executable": "pwsh",
+    "args": ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "./ApplicationResource.ps1", "-Operation", "set", { "whatIfArg": "-WhatIf" }],
+    "input": "stdin",
+    "implementsPretest": true,
+    "return": "state",
+    "requireSecurityContext": "elevated"
+  },
+  "exitCodes": {
+    "0": "Success",
+    "1": "Error (see the error message)"
+  },
+  "schema": {
+    "embedded": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "WebServer/Application",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "enum": ["Chrome", "Firefox", "NotepadPlusPlus", "Ssms"],
+          "description": "The application."
+        },
+        "ensure": {
+          "type": "string",
+          "enum": ["Present", "Absent"],
+          "default": "Present",
+          "description": "Whether the application should be installed."
+        },
+        "keepUpdated": {
+          "type": "boolean",
+          "default": false,
+          "description": "With ensure Present: test fails on an older version and set upgrades it."
+        },
+        "scriptsPath": {
+          "type": "string",
+          "writeOnly": true,
+          "description": "Folder with Install-<name>.ps1 and Uninstall-<name>.ps1. It must not be user-writable. Default: next to the resource script, then ..\\..\\Applications."
+        },
+        "proxy": {
+          "type": "string",
+          "pattern": "^(https?://.*)?$",
+          "writeOnly": true,
+          "description": "Proxy server for the version lookup and the download, e.g. http://proxy.example.com:8080. It gets the Windows credentials of the account running dsc. Install only."
+        },
+        "installerPath": {
+          "type": "string",
+          "writeOnly": true,
+          "description": "Full path of a local installer to use instead of downloading; for SSMS the vs_SSMS.exe of an offline layout. Install only."
+        },
+        "channel": {
+          "type": "string",
+          "enum": ["Release", "ESR"],
+          "description": "Firefox only: the release channel. It is never switched."
+        },
+        "language": {
+          "type": "string",
+          "pattern": "^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$",
+          "writeOnly": true,
+          "description": "Firefox only: installer locale, e.g. en-US."
+        },
+        "noUpdater": {
+          "type": "boolean",
+          "writeOnly": true,
+          "description": "Notepad++ only: install without the built-in updater."
+        },
+        "majorVersion": {
+          "type": "integer",
+          "minimum": 21,
+          "maximum": 99,
+          "description": "SSMS only: the major release branch. Default 22."
+        },
+        "noWeb": {
+          "type": "boolean",
+          "writeOnly": true,
+          "description": "SSMS only: install from the offline layout given in installerPath, without downloading."
+        },
+        "installed": {
+          "type": "boolean",
+          "readOnly": true,
+          "description": "True when the application is installed."
+        },
+        "installedVersion": {
+          "type": "string",
+          "readOnly": true,
+          "description": "The installed version (with ensure Absent, the version found before removal)."
+        },
+        "latestVersion": {
+          "type": "string",
+          "readOnly": true,
+          "description": "The latest version, when it was looked up."
+        },
+        "upToDate": {
+          "type": ["boolean", "null"],
+          "readOnly": true,
+          "description": "Whether the installed version is the latest; null when not looked up."
+        },
+        "changed": {
+          "type": "boolean",
+          "readOnly": true
+        },
+        "rebootRequired": {
+          "type": "boolean",
+          "readOnly": true
+        },
+        "message": {
+          "type": "string",
+          "readOnly": true
+        },
+        "_inDesiredState": {
+          "type": ["boolean", "null"],
+          "readOnly": true
+        },
+        "_restartRequired": {
+          "type": "array",
+          "items": { "type": "object" },
+          "readOnly": true
+        }
+      }
+    }
+  }
+}

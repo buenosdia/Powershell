@@ -6,11 +6,16 @@ Returns IIS-related events (ASP.NET, WAS, Schannel, HTTP.sys, W3SVC) from the lo
 .DESCRIPTION
 Queries the Application and System logs for events from IIS-related providers in a time window
 and returns one object per event, newest first within each source. Providers that are not
-registered on the computer are skipped with a warning. Run as administrator to read all events.
+registered on the computer are skipped; a source with none at all is skipped with a warning.
+Run as administrator to read all events.
 .PARAMETER Source
 Event sources to query. Default: all of them.
-AspNet = ASP.NET and .NET Runtime (Application log); WAS = Windows Process Activation Service;
-Schannel = TLS/SSL; HttpSys = HTTP.sys; IIS = W3SVC and worker processes (all System log).
+AspNet   = ASP.NET, .NET Runtime and the ASP.NET Core Module (Application log).
+WAS      = Windows Process Activation Service (System log).
+Schannel = TLS/SSL (System log).
+HttpSys  = HTTP.sys (System log).
+IIS      = W3SVC, iisreset and the Application Host Helper Service (System log), plus worker
+           process events and w3wp.exe crashes (Application log).
 .PARAMETER StartTime
 Start of the time window. Default: 24 hours ago.
 .PARAMETER EndTime
@@ -51,6 +56,12 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 
+function Write-VerboseLog {
+    # Verbose text with the date and computer name, so logs from several servers can be merged.
+    param([string]$Message)
+    Write-Verbose "$(Get-Date) [$env:COMPUTERNAME] $Message"
+}
+
 if ($StartTime -ge $EndTime) {
     throw "StartTime ($StartTime) must be earlier than EndTime ($EndTime)."
 }
@@ -59,56 +70,81 @@ if ($StartTime -ge $EndTime) {
 $LevelMap = @{ Critical = @(1); Error = @(2); Warning = @(3); Information = @(0, 4); Verbose = @(5) }
 $LevelValues = @($Level | ForEach-Object { $LevelMap[$_] } | Sort-Object -Unique)
 
-# Provider names differ across Windows versions and roles; wildcards are resolved below.
+# Each source is one or more queries: a log, the providers to look for in it (wildcards are
+# resolved below) and, optionally, a value that one of the event's data fields must equal.
 $SourceMap = @{
-    AspNet   = @{ LogName = 'Application'; Providers = @('ASP.NET*', '.NET Runtime') }
-    WAS      = @{ LogName = 'System'; Providers = @('Microsoft-Windows-WAS') }
-    Schannel = @{ LogName = 'System'; Providers = @('Schannel') }
-    HttpSys  = @{ LogName = 'System'; Providers = @('Microsoft-Windows-HttpEvent', 'HTTP') }
-    IIS      = @{ LogName = 'System'; Providers = @('Microsoft-Windows-IIS-W3SVC', 'W3SVC', 'IIS-W3SVC-WP') }
+    AspNet   = @(
+        @{ LogName = 'Application'; Providers = @('ASP.NET*', '.NET Runtime', 'IIS AspNetCore Module*'); Data = $null }
+    )
+    WAS      = @(
+        @{ LogName = 'System'; Providers = @('Microsoft-Windows-WAS'); Data = $null }
+    )
+    Schannel = @(
+        @{ LogName = 'System'; Providers = @('Schannel'); Data = $null }
+    )
+    HttpSys  = @(
+        @{ LogName = 'System'; Providers = @('Microsoft-Windows-HttpEvent', 'Microsoft-Windows-HttpService'); Data = $null }
+    )
+    IIS      = @(
+        @{ LogName = 'System'; Providers = @('Microsoft-Windows-IIS-W3SVC', 'Microsoft-Windows-IIS-IISReset', 'Microsoft-Windows-IIS-APPHOSTSVC'); Data = $null }
+        @{ LogName = 'Application'; Providers = @('Microsoft-Windows-IIS-W3SVC-WP'); Data = $null }
+        # Worker process crashes: Application Error events whose application name is w3wp.exe.
+        @{ LogName = 'Application'; Providers = @('Application Error'); Data = 'w3wp.exe' }
+    )
 }
 
-foreach ($SourceName in ($Source | Select-Object -Unique)) {
-    $Spec = $SourceMap[$SourceName]
+$ReportDate = "$(Get-Date)"
 
-    # FilterHashtable does not accept wildcards in ProviderName, and naming an unregistered
-    # provider fails the whole query, so resolve candidates against registered providers first.
-    $Providers = New-Object System.Collections.Generic.List[string]
-    foreach ($Candidate in $Spec.Providers) {
-        $Found = @(Get-WinEvent -ListProvider $Candidate -ErrorAction SilentlyContinue -Verbose:$false)
-        foreach ($Provider in $Found) {
-            if ($Provider.Name -and -not $Providers.Contains($Provider.Name)) { $Providers.Add($Provider.Name) }
+foreach ($SourceName in ($Source | Select-Object -Unique)) {
+    $Records = New-Object System.Collections.Generic.List[object]
+    $ProviderCount = 0
+
+    foreach ($Query in $SourceMap[$SourceName]) {
+        # FilterHashtable does not accept wildcards in ProviderName, and naming an unregistered
+        # provider fails the whole query, so resolve candidates against registered providers first.
+        $Providers = New-Object System.Collections.Generic.List[string]
+        foreach ($Candidate in $Query.Providers) {
+            $Found = @(Get-WinEvent -ListProvider $Candidate -ErrorAction SilentlyContinue -Verbose:$false)
+            if ($Found.Count -eq 0) { Write-VerboseLog "Provider '$Candidate' is not registered; skipped." }
+            foreach ($Provider in $Found) {
+                if ($Provider.Name -and -not $Providers.Contains($Provider.Name)) { $Providers.Add($Provider.Name) }
+            }
+        }
+        if ($Providers.Count -eq 0) { continue }
+        $ProviderCount += $Providers.Count
+
+        $Filter = @{
+            LogName      = $Query.LogName
+            ProviderName = $Providers.ToArray()
+            StartTime    = $StartTime
+            EndTime      = $EndTime
+            Level        = $LevelValues
+        }
+        if ($Query.Data) { $Filter.Data = $Query.Data }
+
+        try {
+            foreach ($Record in @(Get-WinEvent -FilterHashtable $Filter -MaxEvents $MaxEvents -ErrorAction Stop -Verbose:$false)) {
+                $Records.Add($Record)
+            }
+        }
+        catch {
+            # "No events found" is reported as an error; match its id, not its (localized) message.
+            if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') {
+                Write-VerboseLog "No events for source '$SourceName' in the $($Query.LogName) log ($($Providers -join ', '))."
+            }
+            else {
+                Write-Warning "Query for source '$SourceName' in the $($Query.LogName) log failed: $($_.Exception.Message)"
+            }
         }
     }
 
-    if ($Providers.Count -eq 0) {
+    if ($ProviderCount -eq 0) {
         Write-Warning "No registered event providers matched source '$SourceName'; skipped."
         continue
     }
 
-    $Filter = @{
-        LogName      = $Spec.LogName
-        ProviderName = $Providers.ToArray()
-        StartTime    = $StartTime
-        EndTime      = $EndTime
-        Level        = $LevelValues
-    }
-
-    try {
-        $Records = @(Get-WinEvent -FilterHashtable $Filter -MaxEvents $MaxEvents -ErrorAction Stop -Verbose:$false)
-    }
-    catch {
-        # "No events found" is reported as an error; match its id, not its (localized) message.
-        if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') {
-            Write-Verbose "No events for source '$SourceName'."
-        }
-        else {
-            Write-Warning "Query for source '$SourceName' failed: $($_.Exception.Message)"
-        }
-        continue
-    }
-
-    foreach ($Record in $Records) {
+    $Newest = @($Records | Sort-Object -Property TimeCreated -Descending | Select-Object -First $MaxEvents)
+    foreach ($Record in $Newest) {
         $Message = $Record.Message
         if ($Message -and $Message.Length -gt $MessageLength) {
             $Message = $Message.Substring(0, $MessageLength) + '...'
@@ -119,6 +155,8 @@ foreach ($SourceName in ($Source | Select-Object -Unique)) {
 
         [pscustomobject]@{
             PSTypeName   = 'IisEventReport.Event'
+            Date         = $ReportDate
+            ComputerName = $env:COMPUTERNAME
             Source       = $SourceName
             TimeCreated  = $Record.TimeCreated
             LogName      = $Record.LogName
@@ -126,7 +164,6 @@ foreach ($SourceName in ($Source | Select-Object -Unique)) {
             EventId      = [int]$Record.Id
             Level        = [int]$Record.Level
             LevelName    = $Record.LevelDisplayName
-            MachineName  = $Record.MachineName
             UserId       = $UserId
             Task         = $Record.TaskDisplayName
             Message      = $Message

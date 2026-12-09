@@ -1,5 +1,4 @@
 #requires -Version 5.1
-#requires -RunAsAdministrator
 
 <#
 .SYNOPSIS
@@ -18,46 +17,53 @@ only Administrators and SYSTEM can read (it holds the old keys), with a manifest
 writing any file fails, the files already changed are rolled back. -RestoreFrom puts a
 backup back.
 
-Without -ValidationKey / -DecryptionKey, new keys are generated (64 and 32 random bytes),
-so every run is a change. For a web farm, generate once with -ExportKeysTo, then pass the
-same keys to every node; a target that already has those keys is left alone
-(Changed = False).
+Without keys, new ones are generated (64 and 32 random bytes), so every run is a change.
+For a web farm, generate once with -ExportKeysTo, copy that file to every node and apply it
+there with -ImportKeysFrom; a target that already has those keys is left alone
+(Changed = False). The export file is written before any web.config is changed.
 
-Returns one object per file: Path, Action, PreviousValidation, PreviousDecryption,
-PreviousKeys, Changed, BackupPath. Keys are never written to the output.
+Returns one object per file: Date, ComputerName, Path, Action, PreviousValidation,
+PreviousDecryption, PreviousKeys, Changed, BackupPath, Message. Keys are never written to
+the output.
 
 Things that may surprise you:
   - Saving a web.config restarts the affected ASP.NET applications, and anything protected
     with the old keys (forms-auth cookies, ViewState, anti-forgery tokens) becomes invalid:
     users sign in again.
-  - Site mode needs IIS (Microsoft.Web.Administration). A path inside a site resolves to
-    its physical folder through the site's applications and virtual directories.
+  - Site mode needs IIS (Microsoft.Web.Administration) and an elevated session, even with
+    -WhatIf. A path inside a site resolves to its physical folder through the site's
+    applications and virtual directories. Changing anything needs an elevated session.
+  - The replaced web.config keeps its permissions, but its owner becomes the account that
+    ran the script.
 .PARAMETER SiteName
 IIS site whose web.config gets the keys.
 .PARAMETER ApplicationPath
 Path within the site, e.g. /app1. Default: the site root.
 .PARAMETER ConfigPath
 One or more web.config files. A file that doesn't exist is created.
+.PARAMETER ImportKeysFrom
+A file written by -ExportKeysTo; its keys are applied. Preferred over typing keys.
 .PARAMETER ValidationKey
-128 hex characters (64 bytes). Give it together with -DecryptionKey to reuse keys.
+128 hex characters (64 bytes). Give it together with -DecryptionKey to reuse keys. Fallback
+for -ImportKeysFrom: keys on a command line end up in history, transcripts and process logs.
 .PARAMETER DecryptionKey
 64 hex characters (32 bytes).
 .PARAMETER ExportKeysTo
-Writes the new <machineKey> element to this file, readable only by Administrators and SYSTEM.
+Writes the <machineKey> element to this file, readable only by Administrators and SYSTEM.
 .PARAMETER RestoreFrom
 A backup folder created by this script; puts its files back.
 .PARAMETER BackupRoot
 Folder for backups. Default: %ProgramData%\IISMachineKey\Backups.
 .EXAMPLE
-.\Set-IISMachineKey.ps1 -WhatIf
+.\Set-IisMachineKey.ps1 -WhatIf
 .EXAMPLE
-.\Set-IISMachineKey.ps1 -ExportKeysTo C:\Secure\machinekey.xml
+.\Set-IisMachineKey.ps1 -ExportKeysTo C:\Secure\machinekey.xml
 .EXAMPLE
-.\Set-IISMachineKey.ps1 -SiteName 'Default Web Site' -ApplicationPath '/app1'
+.\Set-IisMachineKey.ps1 -SiteName 'Default Web Site' -ApplicationPath '/app1'
 .EXAMPLE
-.\Set-IISMachineKey.ps1 -ValidationKey $ValidationKey -DecryptionKey $DecryptionKey -Confirm:$false
+.\Set-IisMachineKey.ps1 -ImportKeysFrom C:\Secure\machinekey.xml -Confirm:$false
 .EXAMPLE
-.\Set-IISMachineKey.ps1 -RestoreFrom 'C:\ProgramData\IISMachineKey\Backups\20261205-142233'
+.\Set-IisMachineKey.ps1 -RestoreFrom 'C:\ProgramData\IISMachineKey\Backups\20261205-142233'
 #>
 [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High', DefaultParameterSetName = 'Machine')]
 [OutputType([pscustomobject])]
@@ -72,6 +78,12 @@ param(
     [Parameter(ParameterSetName = 'File', Mandatory)]
     [ValidateNotNullOrEmpty()]
     [string[]]$ConfigPath,
+
+    [Parameter(ParameterSetName = 'Machine')]
+    [Parameter(ParameterSetName = 'Site')]
+    [Parameter(ParameterSetName = 'File')]
+    [ValidateNotNullOrEmpty()]
+    [string]$ImportKeysFrom,
 
     [Parameter(ParameterSetName = 'Machine')]
     [Parameter(ParameterSetName = 'Site')]
@@ -98,6 +110,30 @@ param(
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+
+function Write-VerboseLog {
+    # Verbose text with the date and computer name, so logs from several servers can be merged.
+    param([string]$Message)
+    Write-Verbose "$(Get-Date) [$env:COMPUTERNAME] $Message"
+}
+
+function Assert-Administrator {
+    # Throws unless this session is elevated.
+    $Principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+    if (-not $Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw "Run this script as administrator (elevated) on $env:COMPUTERNAME."
+    }
+}
+
+function Import-IisAdministration {
+    # Loads Microsoft.Web.Administration from the IIS folder; throws when IIS is not installed.
+    if ('Microsoft.Web.Administration.ServerManager' -as [type]) { return }
+    $AssemblyPath = Join-Path $env:windir 'System32\inetsrv\Microsoft.Web.Administration.dll'
+    if (-not (Test-Path -LiteralPath $AssemblyPath)) {
+        throw "IIS is not installed on $env:COMPUTERNAME ($AssemblyPath not found)."
+    }
+    Add-Type -Path $AssemblyPath
+}
 
 function Get-RandomHexKey {
     param([int]$Bytes)
@@ -153,9 +189,8 @@ function Get-PathWithin {
 
 function Get-SiteConfigPath {
     param([string]$Site, [string]$Path)
-    $Dll = Join-Path $env:SystemRoot 'System32\inetsrv\Microsoft.Web.Administration.dll'
-    if (-not (Test-Path -LiteralPath $Dll)) { throw 'IIS is not installed (Microsoft.Web.Administration.dll not found).' }
-    Add-Type -Path $Dll
+    Import-IisAdministration
+    Assert-Administrator
     $Manager = New-Object Microsoft.Web.Administration.ServerManager
     try {
         $IisSite = $Manager.Sites[$Site]
@@ -264,22 +299,90 @@ function Write-MachineKey {
         if ($CheckKey.GetAttribute('validationKey') -ne $NewValidationKey -or $CheckKey.GetAttribute('decryptionKey') -ne $NewDecryptionKey) {
             throw "$Path : verification of the written keys failed."
         }
-        if (Test-Path -LiteralPath $Path) {
-            # Copying over the original keeps its ACL and owner (a move would carry the temp file's).
-            Copy-Item -LiteralPath $TempPath -Destination $Path -Force
-        }
-        else {
-            Move-Item -LiteralPath $TempPath -Destination $Path
-        }
+        Move-FileIntoPlace -TempPath $TempPath -Path $Path
     }
     finally {
         if (Test-Path -LiteralPath $TempPath) { Remove-Item -LiteralPath $TempPath -Force }
     }
 }
 
+function Move-FileIntoPlace {
+    # Swaps a finished temp file (same folder) in for $Path in one step, so readers see the old
+    # file or the new one, never a partial one. Replace keeps the original's permissions.
+    param([string]$TempPath, [string]$Path)
+    if (Test-Path -LiteralPath $Path) {
+        [System.IO.File]::Replace($TempPath, $Path, [NullString]::Value)
+    }
+    else {
+        [System.IO.File]::Move($TempPath, $Path)
+    }
+}
+
+function Copy-FileIntoPlace {
+    # Copies $Source over $Path through a temp file next to $Path (see Move-FileIntoPlace).
+    param([string]$Source, [string]$Path)
+    $TempPath = "$Path.tmp-$([guid]::NewGuid().ToString('N'))"
+    try {
+        Copy-Item -LiteralPath $Source -Destination $TempPath
+        Move-FileIntoPlace -TempPath $TempPath -Path $Path
+    }
+    finally {
+        if (Test-Path -LiteralPath $TempPath) { Remove-Item -LiteralPath $TempPath -Force }
+    }
+}
+
+function Read-KeyFile {
+    # Reads the <machineKey> element that -ExportKeysTo writes. Returns ValidationKey and DecryptionKey.
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "Key file not found: $Path" }
+    $Xml = New-Object System.Xml.XmlDocument
+    try {
+        $Xml.Load($Path)
+    }
+    catch {
+        throw "Key file $Path is not valid XML: $($_.Exception.Message)"
+    }
+    $Element = $Xml.DocumentElement
+    if ($Element.LocalName -ne 'machineKey') { throw "Key file $Path : root element is not <machineKey>." }
+    $Keys = [pscustomobject]@{
+        ValidationKey = $Element.GetAttribute('validationKey').ToUpperInvariant()
+        DecryptionKey = $Element.GetAttribute('decryptionKey').ToUpperInvariant()
+    }
+    if ($Keys.ValidationKey -notmatch '^[0-9A-F]{128}$' -or $Keys.DecryptionKey -notmatch '^[0-9A-F]{64}$') {
+        throw "Key file $Path : validationKey must be 128 and decryptionKey 64 hexadecimal characters."
+    }
+    $Keys
+}
+
+function Test-KeyFileCurrent {
+    # True when $Path already holds exactly these keys.
+    param([string]$Path, [string]$NewValidationKey, [string]$NewDecryptionKey)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    try {
+        $Existing = Read-KeyFile -Path $Path
+        return ($Existing.ValidationKey -eq $NewValidationKey -and $Existing.DecryptionKey -eq $NewDecryptionKey)
+    }
+    catch {
+        Write-VerboseLog "Existing file $Path is not a key file: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+function Export-KeyFile {
+    param([string]$Path, [string]$NewValidationKey, [string]$NewDecryptionKey)
+    $Folder = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $Folder)) { $null = New-Item -ItemType Directory -Path $Folder -Force }
+    $null = New-Item -ItemType File -Path $Path -Force
+    Protect-SecretPath -Path $Path   # restrict before the secret is written
+    "<machineKey validationKey=`"$NewValidationKey`" decryptionKey=`"$NewDecryptionKey`" validation=`"HMACSHA256`" decryption=`"AES`" />" |
+        Set-Content -LiteralPath $Path -Encoding UTF8
+}
+
 function Get-ActionResult {
-    param([string]$Path, [string]$Action, $Before, [bool]$Changed, [string]$BackupPath)
+    param([string]$Path, [string]$Action, $Before, [bool]$Changed, [string]$BackupPath, [string]$Message)
     [pscustomobject]@{
+        Date               = "$(Get-Date)"
+        ComputerName       = $env:COMPUTERNAME
         Path               = $Path
         Action             = $Action
         PreviousValidation = if ($Before) { $Before.Validation } else { $null }
@@ -287,7 +390,15 @@ function Get-ActionResult {
         PreviousKeys       = if ($Before) { $Before.Keys } else { $null }
         Changed            = $Changed
         BackupPath         = $BackupPath
+        Message            = $Message
     }
+}
+
+function Get-SkipMessage {
+    # Message for an item that ShouldProcess turned down: -WhatIf, or -Confirm answered No.
+    param([string]$Would)
+    if ($WhatIfPreference) { return "WhatIf: would $Would" }
+    'Skipped: not confirmed.'
 }
 
 # Restore
@@ -296,71 +407,147 @@ if ($PSCmdlet.ParameterSetName -eq 'Restore') {
     if (-not (Test-Path -LiteralPath $ManifestPath)) { throw "No manifest.json in $RestoreFrom" }
     $Manifest = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
     foreach ($Entry in @($Manifest.Files | ForEach-Object { $_ })) {
-        $Before = Read-MachineKeyState $Entry.Path
+        # The current file may be the broken one that the restore is meant to fix.
+        $Before = $null
+        try {
+            $Before = Read-MachineKeyState $Entry.Path
+        }
+        catch {
+            Write-Warning "$($Entry.Path) cannot be read as XML ($($_.Exception.Message)); it will be replaced from the backup."
+        }
+        $Changed = $false
         if ($Entry.Existed) {
             $Source = Join-Path $RestoreFrom $Entry.BackupFile
+            if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) { throw "Backup file not found: $Source" }
             $Same = $false
             if (Test-Path -LiteralPath $Entry.Path) {
                 $Same = (Get-FileHash -LiteralPath $Source).Hash -eq (Get-FileHash -LiteralPath $Entry.Path).Hash
             }
-            $Changed = $false
-            if (-not $Same -and $PSCmdlet.ShouldProcess($Entry.Path, "Restore from $Source")) {
-                Copy-Item -LiteralPath $Source -Destination $Entry.Path -Force
-                $Changed = $true
+            if ($Same) {
+                $Message = 'Already identical to the backup.'
             }
-            Get-ActionResult -Path $Entry.Path -Action 'Restore' -Before $Before -Changed $Changed -BackupPath $RestoreFrom
+            elseif ($PSCmdlet.ShouldProcess($Entry.Path, "Restore from $Source")) {
+                Assert-Administrator
+                Copy-FileIntoPlace -Source $Source -Path $Entry.Path
+                $Changed = $true
+                $Message = 'Restored from the backup.'
+            }
+            else {
+                $Message = Get-SkipMessage -Would "restore the file from $Source."
+            }
+            Get-ActionResult -Path $Entry.Path -Action 'Restore' -Before $Before -Changed $Changed -BackupPath $RestoreFrom -Message $Message
         }
         else {
-            $Changed = $false
-            if ((Test-Path -LiteralPath $Entry.Path) -and $PSCmdlet.ShouldProcess($Entry.Path, 'Remove the web.config this script created')) {
+            if (-not (Test-Path -LiteralPath $Entry.Path)) {
+                $Message = 'Already absent.'
+            }
+            elseif ($PSCmdlet.ShouldProcess($Entry.Path, 'Remove the web.config this script created')) {
+                Assert-Administrator
                 Remove-Item -LiteralPath $Entry.Path -Force
                 $Changed = $true
+                $Message = 'Removed; the file did not exist before the backup.'
             }
-            Get-ActionResult -Path $Entry.Path -Action 'Remove' -Before $Before -Changed $Changed -BackupPath $RestoreFrom
+            else {
+                $Message = Get-SkipMessage -Would 'remove the web.config this script created.'
+            }
+            Get-ActionResult -Path $Entry.Path -Action 'Remove' -Before $Before -Changed $Changed -BackupPath $RestoreFrom -Message $Message
         }
     }
     return
 }
 
-# Generate and apply
+# Keys: imported, passed, or generated
+if ($ImportKeysFrom -and ($ValidationKey -or $DecryptionKey)) {
+    throw 'Pass -ImportKeysFrom or -ValidationKey / -DecryptionKey, not both.'
+}
 if ([bool]$ValidationKey -ne [bool]$DecryptionKey) {
     throw 'Pass both -ValidationKey and -DecryptionKey, or neither (to generate new ones).'
 }
-if ($ValidationKey) {
+if ($ImportKeysFrom) {
+    $ImportedKeys = Read-KeyFile -Path $ImportKeysFrom
+    $NewValidationKey = $ImportedKeys.ValidationKey
+    $NewDecryptionKey = $ImportedKeys.DecryptionKey
+    Write-VerboseLog "Using the keys in $ImportKeysFrom."
+}
+elseif ($ValidationKey) {
     $NewValidationKey = $ValidationKey.ToUpperInvariant()
     $NewDecryptionKey = $DecryptionKey.ToUpperInvariant()
-    Write-Verbose 'Using the keys passed on the command line.'
+    Write-VerboseLog 'Using the keys passed on the command line.'
 }
 else {
     $NewValidationKey = Get-RandomHexKey -Bytes 64   # HMACSHA256 validation key
     $NewDecryptionKey = Get-RandomHexKey -Bytes 32   # AES-256 decryption key
-    Write-Verbose 'Generated new keys.'
+    Write-VerboseLog 'Generated new keys.'
 }
 
+# Plan
 $Targets = @(Get-MachineKeyTarget -SetName $PSCmdlet.ParameterSetName -Site $SiteName -Path $ApplicationPath -File $ConfigPath)
 $Plan = foreach ($Target in $Targets) {
     $Before = Read-MachineKeyState $Target
     $KeysMatch = $Before.ValidationKey -eq $NewValidationKey -and $Before.DecryptionKey -eq $NewDecryptionKey
     $Current = $KeysMatch -and $Before.Validation -eq 'HMACSHA256' -and $Before.Decryption -eq 'AES'
-    Write-Verbose ("{0}: validation={1} decryption={2} keys={3}" -f $Target, $Before.Validation, $Before.Decryption, $Before.Keys)
+    Write-VerboseLog ("{0}: validation={1} decryption={2} keys={3}" -f $Target, $Before.Validation, $Before.Decryption, $Before.Keys)
     [pscustomobject]@{ Path = $Target; Before = $Before; Current = $Current }
 }
 $Pending = @($Plan | Where-Object { -not $_.Current })
 foreach ($Item in @($Plan | Where-Object { $_.Current })) {
-    Get-ActionResult -Path $Item.Path -Action 'Update' -Before $Item.Before -Changed $false -BackupPath $null
+    Get-ActionResult -Path $Item.Path -Action 'Update' -Before $Item.Before -Changed $false -BackupPath $null -Message 'Already has these keys.'
 }
+
+$ExportPath = ''
+$ExportPending = $false
+if ($ExportKeysTo) {
+    $ExportPath = [System.IO.Path]::GetFullPath($ExportKeysTo)
+    $ExportPending = -not (Test-KeyFileCurrent -Path $ExportPath -NewValidationKey $NewValidationKey -NewDecryptionKey $NewDecryptionKey)
+    if (-not $ExportPending) {
+        Get-ActionResult -Path $ExportPath -Action 'ExportKeys' -Before $null -Changed $false -BackupPath $null -Message 'Already holds these keys.'
+    }
+}
+
 if ($Pending.Count -eq 0) {
-    Write-Verbose 'Every target already has these keys.'
-    return
-}
-if (-not $PSCmdlet.ShouldProcess(($Pending.Path -join ', '), 'Back up and replace machineKey (HMACSHA256 / AES); ASP.NET apps will restart')) {
-    foreach ($Item in $Pending) { Get-ActionResult -Path $Item.Path -Action 'Update' -Before $Item.Before -Changed $false -BackupPath $null }
+    Write-VerboseLog 'Every target already has these keys.'
+    if ($ExportPending) {
+        if ($PSCmdlet.ShouldProcess($ExportPath, 'Write the machineKey element (the keys) to this file')) {
+            Assert-Administrator
+            Export-KeyFile -Path $ExportPath -NewValidationKey $NewValidationKey -NewDecryptionKey $NewDecryptionKey
+            Get-ActionResult -Path $ExportPath -Action 'ExportKeys' -Before $null -Changed $true -BackupPath $null -Message 'Keys written; only Administrators and SYSTEM can read the file.'
+        }
+        else {
+            Get-ActionResult -Path $ExportPath -Action 'ExportKeys' -Before $null -Changed $false -BackupPath $null -Message (Get-SkipMessage -Would 'write the keys to this file.')
+        }
+    }
     return
 }
 
-# 1. Back up every target first.
-$BackupPath = Join-Path $BackupRoot (Get-Date -Format 'yyyyMMdd-HHmmss')
-$null = New-Item -ItemType Directory -Path $BackupPath -Force
+$ActionText = 'Back up and replace machineKey (HMACSHA256 / AES); ASP.NET apps will restart'
+if ($ExportPending) { $ActionText += "; write the keys to $ExportPath first" }
+if (-not $PSCmdlet.ShouldProcess(($Pending.Path -join ', '), $ActionText)) {
+    if ($ExportPending) {
+        Get-ActionResult -Path $ExportPath -Action 'ExportKeys' -Before $null -Changed $false -BackupPath $null -Message (Get-SkipMessage -Would 'write the keys to this file.')
+    }
+    foreach ($Item in $Pending) {
+        Get-ActionResult -Path $Item.Path -Action 'Update' -Before $Item.Before -Changed $false -BackupPath $null -Message (Get-SkipMessage -Would 'back up the file and replace its machineKey (HMACSHA256 / AES); ASP.NET apps restart.')
+    }
+    return
+}
+Assert-Administrator
+
+# 1. Export first, so the keys are safe before any web.config changes.
+if ($ExportPending) {
+    Export-KeyFile -Path $ExportPath -NewValidationKey $NewValidationKey -NewDecryptionKey $NewDecryptionKey
+    Get-ActionResult -Path $ExportPath -Action 'ExportKeys' -Before $null -Changed $true -BackupPath $null -Message 'Keys written; only Administrators and SYSTEM can read the file.'
+}
+
+# 2. Back up every target.
+# Two runs in the same second must not share a folder: the second manifest would replace the first.
+$BackupStamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$BackupPath = Join-Path $BackupRoot $BackupStamp
+$BackupSuffix = 1
+while (Test-Path -LiteralPath $BackupPath) {
+    $BackupSuffix++
+    $BackupPath = Join-Path $BackupRoot "$BackupStamp-$BackupSuffix"
+}
+$null = New-Item -ItemType Directory -Path $BackupPath
 Protect-SecretPath -Path $BackupPath
 
 $Entries = for ($Index = 0; $Index -lt $Pending.Count; $Index++) {
@@ -376,9 +563,9 @@ $Entries = @($Entries)
     Computer = $env:COMPUTERNAME
     Files    = @($Entries | Select-Object Path, Existed, BackupFile)
 } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $BackupPath 'manifest.json') -Encoding UTF8
-Write-Verbose "Backup: $BackupPath"
+Write-VerboseLog "Backup: $BackupPath"
 
-# 2. Apply; roll back everything already written if one file fails.
+# 3. Apply; roll back everything already written if one file fails.
 $Done = New-Object System.Collections.Generic.List[object]
 try {
     foreach ($Entry in $Entries) {
@@ -389,24 +576,11 @@ try {
 catch {
     Write-Warning "Failed: $($_.Exception.Message). Rolling back $($Done.Count) file(s)."
     foreach ($Entry in $Done) {
-        if ($Entry.Existed) { Copy-Item -LiteralPath (Join-Path $BackupPath $Entry.BackupFile) -Destination $Entry.Path -Force }
+        if ($Entry.Existed) { Copy-FileIntoPlace -Source (Join-Path $BackupPath $Entry.BackupFile) -Path $Entry.Path }
         elseif (Test-Path -LiteralPath $Entry.Path) { Remove-Item -LiteralPath $Entry.Path -Force }
     }
     throw
 }
 foreach ($Entry in $Entries) {
-    Get-ActionResult -Path $Entry.Path -Action 'Update' -Before $Entry.Before -Changed $true -BackupPath $BackupPath
+    Get-ActionResult -Path $Entry.Path -Action 'Update' -Before $Entry.Before -Changed $true -BackupPath $BackupPath -Message "machineKey replaced. Undo: -RestoreFrom '$BackupPath'"
 }
-
-# 3. Optional export for web-farm nodes.
-if ($ExportKeysTo) {
-    $ExportPath = [System.IO.Path]::GetFullPath($ExportKeysTo)
-    $ExportFolder = Split-Path -Parent $ExportPath
-    if (-not (Test-Path -LiteralPath $ExportFolder)) { $null = New-Item -ItemType Directory -Path $ExportFolder -Force }
-    $null = New-Item -ItemType File -Path $ExportPath -Force
-    Protect-SecretPath -Path $ExportPath   # restrict before the secret is written
-    "<machineKey validationKey=`"$NewValidationKey`" decryptionKey=`"$NewDecryptionKey`" validation=`"HMACSHA256`" decryption=`"AES`" />" |
-        Set-Content -LiteralPath $ExportPath -Encoding UTF8
-    Get-ActionResult -Path $ExportPath -Action 'ExportKeys' -Before $null -Changed $true -BackupPath $null
-}
-Write-Verbose "Undo: .\Set-IISMachineKey.ps1 -RestoreFrom '$BackupPath'"

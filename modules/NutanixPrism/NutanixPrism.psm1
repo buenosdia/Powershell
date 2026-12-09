@@ -1,10 +1,11 @@
 #requires -Version 7.0
 
-function New-NxSession {
+function New-NtxSession {
     <#
     .SYNOPSIS
-    Creates a Prism Central v4 connection object for the Get-Nx and Resize-Nx commands.
+    Creates a Prism Central v4 connection object for the Get-Ntx and Resize-Ntx commands.
     #>
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Only builds an in-memory connection object; nothing on Prism changes.')]
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)] [string]$PrismCentral,
@@ -35,7 +36,7 @@ function New-NxSession {
     }
 }
 
-function Invoke-NxRequest {
+function Invoke-NtxRequest {
     param($Session, [string]$Path, [string]$Method = 'GET', $Body, [string]$ETag)
     $User = $Session.Credential.UserName.TrimStart('\')
     $Pair = '{0}:{1}' -f $User, $Session.Credential.GetNetworkCredential().Password
@@ -70,7 +71,7 @@ function Invoke-NxRequest {
     [pscustomobject]@{ Json = $Json; ETag = @($Response.Headers['ETag'])[0] }
 }
 
-function Get-NxCollection {
+function Get-NtxCollection {
     param($Session, [string]$Path, [string]$Filter)
     $Seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $Page = 0
@@ -78,7 +79,7 @@ function Get-NxCollection {
     do {
         $Query = '$page={0}&$limit=100' -f $Page
         if ($Filter) { $Query += '&$filter=' + [uri]::EscapeDataString($Filter) }
-        $Response = (Invoke-NxRequest $Session "${Path}?$Query").Json
+        $Response = (Invoke-NtxRequest $Session "${Path}?$Query").Json
         $Items = @($Response.data | Where-Object { $null -ne $_ })
         foreach ($Item in $Items) {
             if ($Item.extId -and -not $Seen.Add([string]$Item.extId)) {
@@ -92,21 +93,25 @@ function Get-NxCollection {
         if (-not $Items.Count -and $null -ne $Total -and $Count -lt $Total) {
             throw "Inventory ended before all results were returned from $Path."
         }
-    } while ($Items.Count -and (
-        ($null -ne $Total -and $Count -lt $Total) -or ($null -eq $Total -and $Items.Count -eq 100)
-    ))
+    } while ($Items.Count -and (($null -ne $Total -and $Count -lt $Total) -or ($null -eq $Total -and $Items.Count -eq 100)))
 }
 
-function Get-NxVms {
-    [CmdletBinding()]
-    param([Parameter(Mandatory)] $Session, [string]$Filter)
-    Get-NxCollection $Session "vmm/$($Session.VmmApiVersion)/ahv/config/vms" $Filter
-}
-
-function Get-NxVm {
-    [CmdletBinding()]
-    param([Parameter(Mandatory)] $Session, [Parameter(Mandatory)] [guid]$VmExtId, [switch]$WithETag)
-    $Response = Invoke-NxRequest $Session "vmm/$($Session.VmmApiVersion)/ahv/config/vms/$VmExtId"
+function Get-NtxVm {
+    <#
+    .SYNOPSIS
+    Returns every AHV VM (optionally filtered), or one VM when -VmExtId is given.
+    #>
+    [CmdletBinding(DefaultParameterSetName = 'List')]
+    param(
+        [Parameter(Mandatory, Position = 0)] $Session,
+        [Parameter(Mandatory, ParameterSetName = 'ById', Position = 1)] [guid]$VmExtId,
+        [Parameter(ParameterSetName = 'ById')] [switch]$WithETag,
+        [Parameter(ParameterSetName = 'List')] [string]$Filter
+    )
+    if ($PSCmdlet.ParameterSetName -eq 'List') {
+        return Get-NtxCollection $Session "vmm/$($Session.VmmApiVersion)/ahv/config/vms" $Filter
+    }
+    $Response = Invoke-NtxRequest $Session "vmm/$($Session.VmmApiVersion)/ahv/config/vms/$VmExtId"
     if (-not $Response.Json.data -or $Response.Json.data.extId -ne $VmExtId.ToString()) {
         throw "Prism returned no matching VM object for $VmExtId."
     }
@@ -118,54 +123,54 @@ function Get-NxVm {
     $Response.Json.data
 }
 
-function Get-NxSubnets {
+function Get-NtxSubnet {
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Session, [string]$Filter)
-    Get-NxCollection $Session "networking/$($Session.NetworkApiVersion)/config/subnets" $Filter
+    Get-NtxCollection $Session "networking/$($Session.NetworkApiVersion)/config/subnets" $Filter
 }
 
-function Get-NxClusters {
+function Get-NtxCluster {
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Session, [string]$Filter)
-    Get-NxCollection $Session "clustermgmt/$($Session.ClusterApiVersion)/config/clusters" $Filter
+    Get-NtxCollection $Session "clustermgmt/$($Session.ClusterApiVersion)/config/clusters" $Filter
 }
 
-function Get-NxHosts {
+function Get-NtxHost {
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Session, [guid]$ClusterExtId, [string]$Filter)
     $Path = "clustermgmt/$($Session.ClusterApiVersion)/config/hosts"
     if ($PSBoundParameters.ContainsKey('ClusterExtId')) {
         $Path = "clustermgmt/$($Session.ClusterApiVersion)/config/clusters/$ClusterExtId/hosts"
     }
-    Get-NxCollection $Session $Path $Filter
+    Get-NtxCollection $Session $Path $Filter
 }
 
-function Get-NxTemplates {
+function Get-NtxTemplate {
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Session, [string]$Filter)
-    Get-NxCollection $Session "vmm/$($Session.VmmApiVersion)/content/templates" $Filter
+    Get-NtxCollection $Session "vmm/$($Session.VmmApiVersion)/content/templates" $Filter
 }
 
-function Get-NxImages {
+function Get-NtxImage {
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Session, [string]$Filter)
-    Get-NxCollection $Session "vmm/$($Session.VmmApiVersion)/content/images" $Filter
+    Get-NtxCollection $Session "vmm/$($Session.VmmApiVersion)/content/images" $Filter
 }
 
-function Get-NxTask {
+function Get-NtxTask {
     [CmdletBinding()]
     param([Parameter(Mandatory)] $Session, [Parameter(Mandatory)] [string]$TaskExtId)
     $Id = [uri]::EscapeDataString($TaskExtId)
-    (Invoke-NxRequest $Session "prism/$($Session.PrismApiVersion)/config/tasks/$Id").Json.data
+    (Invoke-NtxRequest $Session "prism/$($Session.PrismApiVersion)/config/tasks/$Id").Json.data
 }
 
-function Wait-NxTask {
+function Wait-NtxTask {
     param($Session, [string]$TaskExtId, [int]$TimeoutSeconds)
     if (-not $TaskExtId) { throw 'Prism returned no task ID. Check Prism Tasks before retrying.' }
-    Write-Verbose "Waiting for Prism task $TaskExtId."
+    Write-Verbose "$(Get-Date) [$env:COMPUTERNAME] Waiting for Prism task $TaskExtId."
     $Deadline = [Diagnostics.Stopwatch]::StartNew()
     do {
-        $Task = Get-NxTask $Session $TaskExtId
+        $Task = Get-NtxTask $Session $TaskExtId
         if ($Task.status -eq 'SUCCEEDED') { return }
         if ($Task.status -in 'FAILED', 'ABORTED', 'CANCELED', 'CANCELLED') {
             $Messages = @($Task.errorMessages.message) + @($Task.legacyErrorMessage)
@@ -177,11 +182,11 @@ function Wait-NxTask {
     throw "Prism task $TaskExtId timed out (last status: $($Task.status)). Check the task before retrying."
 }
 
-function Wait-NxVmDetail {
+function Wait-NtxVmDetail {
     param($Session, [guid]$VmExtId, [scriptblock]$Condition, [int]$TimeoutSeconds, [string]$Expected)
     $Deadline = [Diagnostics.Stopwatch]::StartNew()
     do {
-        $Read = Get-NxVm $Session $VmExtId -WithETag
+        $Read = Get-NtxVm $Session $VmExtId -WithETag
         if (& $Condition $Read.Data) { return $Read }
         if ($Deadline.Elapsed.TotalSeconds -lt $TimeoutSeconds) { Start-Sleep -Seconds 2 }
     } while ($Deadline.Elapsed.TotalSeconds -lt $TimeoutSeconds)
@@ -190,20 +195,19 @@ function Wait-NxVmDetail {
         $Expected, $Vm.powerState, $Vm.numSockets, $Vm.numCoresPerSocket, $Vm.numThreadsPerCore, $Vm.memorySizeBytes)
 }
 
-function Invoke-NxVmAction {
+function Invoke-NtxVmAction {
     param($Session, [string]$VmPath, [ValidateSet('shutdown', 'power-on')] [string]$Action,
         [string]$ETag, [int]$TimeoutSeconds)
-    $Response = Invoke-NxRequest $Session "$VmPath/`$actions/$Action" -Method POST -ETag $ETag
-    Wait-NxTask $Session $Response.Json.data.extId $TimeoutSeconds
+    $Response = Invoke-NtxRequest $Session "$VmPath/`$actions/$Action" -Method POST -ETag $ETag
+    Wait-NtxTask $Session $Response.Json.data.extId $TimeoutSeconds
 }
 
-function Test-NxHardware {
+function Test-NtxHardware {
     param($Vm, $Target)
-    $Vm.numSockets -eq $Target.numSockets -and $Vm.numCoresPerSocket -eq $Target.numCoresPerSocket -and
-        $Vm.numThreadsPerCore -eq $Target.numThreadsPerCore -and $Vm.memorySizeBytes -eq $Target.memorySizeBytes
+    $Vm.numSockets -eq $Target.numSockets -and $Vm.numCoresPerSocket -eq $Target.numCoresPerSocket -and $Vm.numThreadsPerCore -eq $Target.numThreadsPerCore -and $Vm.memorySizeBytes -eq $Target.memorySizeBytes
 }
 
-function Get-NxResizeDecision {
+function Get-NtxResizeDecision {
     param($Vm, $Target, [switch]$OfflineOnly)
     if ($Vm.powerState -notin 'ON', 'OFF') {
         throw "VM '$($Vm.name)' returned power state '$($Vm.powerState)'. Wait for it to reach ON or OFF."
@@ -213,7 +217,7 @@ function Get-NxResizeDecision {
             throw "VM '$($Vm.name)' returned no valid $Field. Hardware cannot be verified."
         }
     }
-    if (Test-NxHardware $Vm $Target) {
+    if (Test-NtxHardware $Vm $Target) {
         return @{ Mode = 'NoChange'; Reason = 'Hardware already matches' }
     }
     if ($Vm.powerState -eq 'OFF') {
@@ -237,7 +241,7 @@ function Get-NxResizeDecision {
     @{ Mode = 'Live'; Reason = 'Attempt an increase while the VM is running' }
 }
 
-function Resize-NxVmHardware {
+function Resize-NtxVmHardware {
     <#
     .SYNOPSIS
     Resizes a single AHV VM and restores its original power state on success.
@@ -268,17 +272,18 @@ function Resize-NxVmHardware {
         numThreadsPerCore = $ThreadsPerCore; memorySizeBytes = [long]$MemoryGiB * 1GB
     }
     $HasExpectedCluster = $PSBoundParameters.ContainsKey('ExpectedClusterExtId')
-    $Snapshot = Get-NxVm $Session $VmExtId -WithETag
+    $Snapshot = Get-NtxVm $Session $VmExtId -WithETag
     $Initial = $Snapshot.Data
     if (($ExpectedName -and $Initial.name -ne $ExpectedName) -or
         ($HasExpectedCluster -and $Initial.cluster.extId -ne $ExpectedClusterExtId.ToString())) {
         throw "VM $VmExtId no longer matches the expected name or cluster."
     }
-    $Decision = Get-NxResizeDecision $Initial $Target -OfflineOnly:$OfflineOnly
+    $Decision = Get-NtxResizeDecision $Initial $Target -OfflineOnly:$OfflineOnly
     if ($Decision.Mode -ne 'NoChange' -and -not $Snapshot.ETag) {
         throw "Prism supplied no ETag for '$($Initial.name)'."
     }
     $Result = [pscustomobject]@{
+        Date = "$(Get-Date)"; ComputerName = $env:COMPUTERNAME
         Name = $Initial.name; VmExtId = $VmExtId; ClusterExtId = $Initial.cluster.extId
         Mode = $Decision.Mode; Reason = $Decision.Reason; Status = 'Planned'
         InitialPowerState = $Initial.powerState; FinalPowerState = $null; Restarted = $false
@@ -295,16 +300,15 @@ function Resize-NxVmHardware {
     }
 
     $Label = "$($Initial.name) ($VmExtId)"
-    $Description = "{0}: {1} socket(s) x {2} core(s) x {3} thread(s), {4} GiB. {5}" -f
-        $Decision.Mode, $CpuSockets, $CoresPerSocket, $ThreadsPerCore, $MemoryGiB, $Decision.Reason
+    $Description = "{0}: {1} socket(s) x {2} core(s) x {3} thread(s), {4} GiB. {5}" -f $Decision.Mode, $CpuSockets, $CoresPerSocket, $ThreadsPerCore, $MemoryGiB, $Decision.Reason
     if (-not $PSCmdlet.ShouldProcess($Label, $Description)) { return $Result }
 
     $VmPath = "vmm/$($Session.VmmApiVersion)/ahv/config/vms/$VmExtId"
     $Phase = 'pre-update check'
     try {
-        $Current = Get-NxVm $Session $VmExtId -WithETag
+        $Current = Get-NtxVm $Session $VmExtId -WithETag
         $Vm = $Current.Data
-        $CurrentDecision = Get-NxResizeDecision $Vm $Target -OfflineOnly:$OfflineOnly
+        $CurrentDecision = Get-NtxResizeDecision $Vm $Target -OfflineOnly:$OfflineOnly
         if ($Vm.name -ne $Initial.name -or $Vm.cluster.extId -ne $Initial.cluster.extId -or
             $Vm.powerState -ne $Initial.powerState -or $CurrentDecision.Mode -ne $Decision.Mode -or
             $Current.ETag -ne $Snapshot.ETag) {
@@ -313,9 +317,9 @@ function Resize-NxVmHardware {
 
         if ($Decision.Mode -eq 'ShutdownResizeRestart') {
             $Phase = 'graceful ACPI shutdown'
-            Write-Verbose "Requesting guest shutdown for $Label."
-            Invoke-NxVmAction $Session $VmPath shutdown $Current.ETag $TimeoutSeconds
-            $Current = Wait-NxVmDetail $Session $VmExtId { param($Vm) $Vm.powerState -eq 'OFF' } $TimeoutSeconds 'power state OFF'
+            Write-Verbose "$(Get-Date) [$env:COMPUTERNAME] Requesting guest shutdown for $Label."
+            Invoke-NtxVmAction $Session $VmPath shutdown $Current.ETag $TimeoutSeconds
+            $Current = Wait-NtxVmDetail $Session $VmExtId { param($Vm) $Vm.powerState -eq 'OFF' } $TimeoutSeconds 'power state OFF'
             if ($Current.Data.name -ne $Initial.name -or $Current.Data.cluster.extId -ne $Initial.cluster.extId) {
                 throw 'VM name or cluster changed during shutdown.'
             }
@@ -327,27 +331,25 @@ function Resize-NxVmHardware {
         foreach ($Field in $Target.Keys) {
             $Spec | Add-Member -NotePropertyName $Field -NotePropertyValue $Target[$Field] -Force
         }
-        Write-Verbose "Submitting hardware update for $Label."
-        $Update = Invoke-NxRequest $Session $VmPath -Method PUT -Body $Spec -ETag $Current.ETag
-        Wait-NxTask $Session $Update.Json.data.extId $TimeoutSeconds
+        Write-Verbose "$(Get-Date) [$env:COMPUTERNAME] Submitting hardware update for $Label."
+        $Update = Invoke-NtxRequest $Session $VmPath -Method PUT -Body $Spec -ETag $Current.ETag
+        Wait-NtxTask $Session $Update.Json.data.extId $TimeoutSeconds
 
         $Phase = 'hardware verification'
         $ExpectedState = if ($Decision.Mode -eq 'Live') { 'ON' } else { 'OFF' }
-        $Verified = Wait-NxVmDetail $Session $VmExtId {
+        $Verified = Wait-NtxVmDetail $Session $VmExtId {
             param($Vm)
-            $Vm.name -eq $Initial.name -and $Vm.cluster.extId -eq $Initial.cluster.extId -and
-                $Vm.powerState -eq $ExpectedState -and (Test-NxHardware $Vm $Target)
+            $Vm.name -eq $Initial.name -and $Vm.cluster.extId -eq $Initial.cluster.extId -and $Vm.powerState -eq $ExpectedState -and (Test-NtxHardware $Vm $Target)
         } $TimeoutSeconds "requested sizing and power state $ExpectedState"
 
         if ($Decision.Mode -eq 'ShutdownResizeRestart') {
             $Phase = 'power-on'
-            Write-Verbose "Powering on $Label after sizing verification."
-            Invoke-NxVmAction $Session $VmPath 'power-on' $Verified.ETag $TimeoutSeconds
+            Write-Verbose "$(Get-Date) [$env:COMPUTERNAME] Powering on $Label after sizing verification."
+            Invoke-NtxVmAction $Session $VmPath 'power-on' $Verified.ETag $TimeoutSeconds
             $Phase = 'verification after power-on'
-            $Verified = Wait-NxVmDetail $Session $VmExtId {
+            $Verified = Wait-NtxVmDetail $Session $VmExtId {
                 param($Vm)
-                $Vm.name -eq $Initial.name -and $Vm.cluster.extId -eq $Initial.cluster.extId -and
-                    $Vm.powerState -eq 'ON' -and (Test-NxHardware $Vm $Target)
+                $Vm.name -eq $Initial.name -and $Vm.cluster.extId -eq $Initial.cluster.extId -and $Vm.powerState -eq 'ON' -and (Test-NtxHardware $Vm $Target)
             } $TimeoutSeconds 'requested sizing and power state ON'
             $Result.Restarted = $true
         }
@@ -360,5 +362,4 @@ function Resize-NxVmHardware {
     }
 }
 
-Export-ModuleMember -Function New-NxSession, Get-NxVms, Get-NxVm, Get-NxSubnets, Get-NxClusters,
-    Get-NxHosts, Get-NxTemplates, Get-NxImages, Get-NxTask, Resize-NxVmHardware
+Export-ModuleMember -Function New-NtxSession, Get-NtxVm, Get-NtxSubnet, Get-NtxCluster, Get-NtxHost, Get-NtxTemplate, Get-NtxImage, Get-NtxTask, Resize-NtxVmHardware

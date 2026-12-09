@@ -11,69 +11,115 @@ The configuration:
   - copies build files from -SourcePath and installs .NET 3.5 from <files>\sources\sxs
   - installs the Windows features in -WindowsFeature
   - removes the Default Web Site and the default application pools
-  - sets server-wide IIS W3C logging (with an X-Forwarded-For custom field)
+  - sets server-wide IIS W3C logging (with an X-Forwarded-For request header field)
   - installs the packages in -Package (MSI or EXE, SHA256-verified)
-  - creates the web root, shares it and grants NTFS rights
+  - creates the web root and grants NTFS rights; shares it only if -ShareName is given
   - if Web-ASP is in -WindowsFeature (it isn't by default), turns classic ASP debugging,
     browser error output and parent paths OFF
   - sets MSDTC network security (Mutual authentication, no inbound/outbound)
 
 Every insecure setting of the original build is off by default and has a parameter
-to loosen it per server. NTFS rights and share access lists are enforced as given.
+to loosen it per server.
 
 Required DSC resource modules (install on the authoring machine and the node):
   PSDesiredStateConfiguration 1.1 (built in), WebAdministrationDsc 4.1.0 or later,
   ComputerManagementDsc 8.0.0 or later (SmbShare), cNtfsAccessControl 1.4.1 or later.
 
 Gotchas:
-  - Downloads must use https:// and must have a Sha256; a mismatch fails the resource.
+  - The default paths assume this drive layout: build files in C:\Temp\ServerBuilder,
+    IIS logs in D:\LogFiles, web root in E:\wwwroot. A server without a D: or E: drive
+    needs -IisLogPath and -WebRootPath.
+  - NTFS rights are added for the listed principals only. Inherited rights and other
+    principals' rights on the web root stay, unless you use -DisableWebRootInheritance.
+  - Every package needs a Sha256; a mismatch fails the resource. Downloads must use
+    https://. Installers on a URL or UNC path are copied to the node, checked, and run
+    from the copy. UNC paths are read as the computer account.
   - Installers run as SYSTEM with no desktop: every EXE needs silent arguments.
+  - Package Arguments and URLs are stored in the .mof as plain text, also when the
+    credential is encrypted. Don't put passwords or license keys in Arguments.
+  - A package fails if its DisplayName pattern matches nothing after the install, so a
+    wrong pattern doesn't reinstall it at every consistency check.
   - If another installation is running (exit code 1618) the resource fails and is
     retried at the next consistency check; no installer process is ever killed.
+  - DefaultAppPool is removed by default: give every new site its own application pool.
   - -SourceCredential is stored in the .mof: encrypt it with a certificate (see
     the examples). PSDscAllowPlainTextPassword is for labs only.
 .PARAMETER ComputerName
 Node name(s) to compile a .mof for. Must match NodeName in -ConfigurationData.
 .PARAMETER SourcePath
-Folder (local or UNC) with the build files. Copied to -WorkingPath. Must contain
-sources\sxs for .NET 3.5 unless -Net35SourcePath points elsewhere.
+Folder (local or UNC) with the build files. Copied to -WorkingPath, and copied again
+when a file's modified date changes or a file is added. Must contain sources\sxs for
+.NET 3.5 unless -Net35SourcePath points elsewhere.
 .PARAMETER SourceCredential
 Account used to read -SourcePath when the computer account cannot.
 .PARAMETER WorkingPath
 Local folder the build files are copied to. Downloads go to <WorkingPath>\PreReqs,
-installer logs to <WorkingPath>\Logs.
+installer logs to <WorkingPath>\Logs. Default: C:\Temp\ServerBuilder.
+.PARAMETER Net35SourcePath
+Folder with the .NET 3.5 payload. Default: <WorkingPath>\sources\sxs.
+.PARAMETER WindowsFeature
+Windows features to install (ServerManager names). Must include Web-Server.
+NET-Framework-Core is always installed, from -Net35SourcePath.
+.PARAMETER RemoveAppPool
+Application pools to remove. Default: the pools IIS and .NET create, DefaultAppPool included.
+.PARAMETER IisLogPath
+Local folder for the IIS logs. Default: D:\LogFiles.
 .PARAMETER Package
-Packages to install. Each entry is a hashtable with these keys:
+Packages to install, in this order. Each entry is a hashtable with these keys (any
+other key is an error):
   Name            Letters and digits only; used for the resource and file names.
   DisplayName     Regex matched against installed programs (both registry views).
                   Anchor it (^...$) so an x64 product does not satisfy an x86 test.
-  Path            https:// URL or local/UNC path of the installer.
-  Sha256          SHA256 of the installer. Required for URLs, checked when given.
+  Path            https:// URL, UNC path or full local path of the installer.
+  Sha256          SHA256 of the installer. Required.
   Type            Msi or Exe. Inferred from the extension when omitted.
   Arguments       Extra msiexec properties (Msi) or silent switches (Exe; required).
-  SuccessExitCode Extra exit codes that mean success (0, 3010, 1641 always do).
+  SuccessExitCode Extra exit codes (numbers) that mean success (0, 3010, 1641 always do).
 .PARAMETER WebRootPath
-Folder that is shared and receives the NTFS rights (the parent of the site folders).
+Local folder that receives the NTFS rights (the parent of the site folders).
+Default: E:\wwwroot.
 .PARAMETER SiteFolder
 Site folders created under -WebRootPath.
 .PARAMETER ShareName
-Share name for -WebRootPath. Empty skips the share.
+Share name for -WebRootPath. Default: empty, which creates no share.
+.PARAMETER ShareFullAccess
+Principals given Full Control on the share. Default: BUILTIN\Administrators.
 .PARAMETER ShareChangeAccess
-Principals given Change on the share (default none). -ShareFullAccess,
--ShareChangeAccess and -ShareReadAccess are enforced exactly as given.
+Principals given Change on the share (default none). With -ShareName, the three
+-Share*Access lists are enforced exactly as given; a principal may be in only one.
+.PARAMETER ShareReadAccess
+Principals given Read on the share (default none).
+.PARAMETER WebRootFullControl
+Principals granted FullControl on -WebRootPath. Default: BUILTIN\Administrators.
 .PARAMETER WebRootModify
 Principals granted Modify on the whole web root (e.g. a deployment group).
 .PARAMETER WebRootReadAndExecute
 Principals granted ReadAndExecute on -WebRootPath (includes the IIS accounts).
+.PARAMETER DisableWebRootInheritance
+Stops -WebRootPath inheriting rights from its parent and removes the inherited ones, so
+only the -WebRoot* principals keep access. NT AUTHORITY\SYSTEM gets FullControl unless
+you list it yourself. Check running sites first: accounts that relied on inherited
+rights lose access.
 .PARAMETER WritableFolder
 Folders, relative to -WebRootPath, where -WritableFolderPrincipal gets Modify
 (e.g. upload or cache folders an application writes to).
+.PARAMETER WritableFolderPrincipal
+Principals granted Modify on each -WritableFolder. Default: BUILTIN\IIS_IUSRS.
 .PARAMETER EnableAspParentPaths
-Each -EnableAsp* switch turns the matching server-wide classic ASP setting on.
-They are off by default; enable them only on servers whose applications need them.
-They need Web-ASP in -WindowsFeature.
+Turns the server-wide classic ASP setting enableParentPaths on. The -EnableAsp* switches
+are off by default and need Web-ASP in -WindowsFeature.
+.PARAMETER EnableAspClientDebug
+Turns classic ASP client-side debugging (appAllowClientDebug) on.
+.PARAMETER EnableAspServerDebugging
+Turns classic ASP server-side debugging (appAllowDebugging) on.
+.PARAMETER EnableAspScriptErrorsToBrowser
+Sends classic ASP script errors to the browser (scriptErrorSentToBrowser).
 .PARAMETER DtcAuthenticationLevel
 MSDTC network authentication: Mutual (default), Incoming or NoAuth.
+.PARAMETER DtcInboundTransactions
+Allows inbound MSDTC network transactions (off by default).
+.PARAMETER DtcOutboundTransactions
+Allows outbound MSDTC network transactions (off by default).
 .EXAMPLE
 . .\WebServerDsc.ps1
 $Packages = @(
@@ -103,12 +149,13 @@ $ConfigData = @{
 }
 $BuildCred = Get-Credential -Message 'Account that can read the build share'
 WebServerDsc -ComputerName WEB01 -ConfigurationData $ConfigData -SourcePath '\\fs01.contoso.com\Build\Web' `
-    -SourceCredential $BuildCred -ShareChangeAccess 'CONTOSO\WebDeploy' -WritableFolder 'MAIN\App_Data' `
-    -OutputPath C:\Dsc\WebServerDsc
+    -SourceCredential $BuildCred -ShareName wwwroot -ShareChangeAccess 'CONTOSO\WebDeploy' `
+    -WritableFolder 'MAIN\App_Data' -DisableWebRootInheritance -OutputPath C:\Dsc\WebServerDsc
 Start-DscConfiguration -Path C:\Dsc\WebServerDsc -ComputerName WEB01 -Wait -Verbose
 
 Encrypts the source credential in the .mof with the node's DSC certificate (the LCM
-must be configured with the same thumbprint). Delete the .mof files when done.
+must be configured with the same thumbprint), shares the web root with the deployment
+group and removes inherited NTFS rights from it. Delete the .mof files when done.
 #>
 Configuration WebServerDsc {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute(
@@ -153,7 +200,7 @@ Configuration WebServerDsc {
             'Classic .NET AppPool', 'DefaultAppPool'
         ),
 
-        [ValidateNotNullOrEmpty()]
+        [ValidatePattern('^[A-Za-z]:\\')]
         [string]$IisLogPath = 'D:\LogFiles',
 
         [hashtable[]]$Package,
@@ -163,19 +210,21 @@ Configuration WebServerDsc {
 
         [string[]]$SiteFolder = @('MAIN'),
 
-        [string]$ShareName = 'wwwroot',
+        [string]$ShareName = '',
 
         [string[]]$ShareFullAccess = @('BUILTIN\Administrators'),
 
         [string[]]$ShareChangeAccess = @(),
 
-        [string[]]$ShareReadAccess = @('NT AUTHORITY\Authenticated Users'),
+        [string[]]$ShareReadAccess = @(),
 
         [string[]]$WebRootFullControl = @('BUILTIN\Administrators'),
 
         [string[]]$WebRootModify = @(),
 
         [string[]]$WebRootReadAndExecute = @('BUILTIN\Users', 'BUILTIN\IIS_IUSRS', 'NT AUTHORITY\IUSR'),
+
+        [switch]$DisableWebRootInheritance,
 
         [string[]]$WritableFolder = @(),
 
@@ -206,20 +255,67 @@ Configuration WebServerDsc {
     if ($WindowsFeature -notcontains 'Web-Server') {
         throw "-WindowsFeature must include 'Web-Server'."
     }
+    # Each feature once (names are not case-sensitive). NET-Framework-Core has its own resource.
+    $SeenFeature = @{ 'NET-Framework-Core' = $true }
+    $FeatureList = @()
+    foreach ($FeatureName in @($WindowsFeature | Where-Object { $_ } | ForEach-Object { $_.Trim() })) {
+        if (-not $SeenFeature.ContainsKey($FeatureName)) {
+            $SeenFeature[$FeatureName] = $true
+            $FeatureList += $FeatureName
+        }
+    }
+
     if (-not $Net35SourcePath) {
         $Net35SourcePath = [System.IO.Path]::Combine($WorkingPath, 'sources\sxs')
     }
     $PreReqPath = [System.IO.Path]::Combine($WorkingPath, 'PreReqs')
     $InstallLogPath = [System.IO.Path]::Combine($WorkingPath, 'Logs')
 
-    $AllAclPrincipal = @($WebRootFullControl) + @($WebRootModify) + @($WebRootReadAndExecute) | Where-Object { $_ }
+    # With inheritance off, SYSTEM needs its own entry.
+    $FullControlList = @($WebRootFullControl | Where-Object { $_ })
+    if ($DisableWebRootInheritance) {
+        $ListedPrincipal = $FullControlList + @($WebRootModify) + @($WebRootReadAndExecute)
+        if (@($ListedPrincipal | Where-Object { $_ -in 'NT AUTHORITY\SYSTEM', 'SYSTEM' }).Count -eq 0) {
+            $FullControlList += 'NT AUTHORITY\SYSTEM'
+        }
+    }
+    $AllAclPrincipal = $FullControlList + @($WebRootModify) + @($WebRootReadAndExecute) | Where-Object { $_ }
     $DuplicatePrincipal = @($AllAclPrincipal | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Name })
     if ($DuplicatePrincipal.Count -gt 0) {
         throw "Principal(s) listed in more than one -WebRoot* access list: $($DuplicatePrincipal -join ', ')."
     }
-    foreach ($Folder in @($SiteFolder) + @($WritableFolder) | Where-Object { $_ }) {
-        if ([System.IO.Path]::IsPathRooted($Folder) -or $Folder -match '(^|[\\/])\.\.([\\/]|$)') {
+    if ($ShareName) {
+        $AllSharePrincipal = @($ShareFullAccess) + @($ShareChangeAccess) + @($ShareReadAccess) | Where-Object { $_ }
+        $DuplicateSharePrincipal = @($AllSharePrincipal | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Name })
+        if ($DuplicateSharePrincipal.Count -gt 0) {
+            throw "Principal(s) listed in more than one -Share*Access list: $($DuplicateSharePrincipal -join ', ')."
+        }
+    }
+
+    # Folders under the web root: normalized, each one once (names are not case-sensitive).
+    $SiteFolderList = @($SiteFolder | Where-Object { $_ } | ForEach-Object { ($_ -replace '/', '\').Trim().Trim('\') } | Where-Object { $_ })
+    $WritableFolderInput = @($WritableFolder | Where-Object { $_ } | ForEach-Object { ($_ -replace '/', '\').Trim().Trim('\') } | Where-Object { $_ })
+    $SeenFolder = @{}
+    $FolderResourceOwner = @{}
+    $AllFolderList = @()
+    $WritableFolderList = @()
+    foreach ($Folder in $SiteFolderList + $WritableFolderInput) {
+        if ([System.IO.Path]::IsPathRooted($Folder) -or $Folder -match '(^|\\)\.\.(\\|$)') {
             throw "Folder '$Folder' must be a relative path under -WebRootPath without '..'."
+        }
+        $FolderResourceName = $Folder -replace '[^A-Za-z0-9]', '_'
+        if ($FolderResourceOwner.ContainsKey($FolderResourceName) -and $FolderResourceOwner[$FolderResourceName] -ne $Folder) {
+            throw "Folders '$Folder' and '$($FolderResourceOwner[$FolderResourceName])' differ only in punctuation and can't be told apart. Rename one."
+        }
+        $FolderResourceOwner[$FolderResourceName] = $Folder
+        if (-not $SeenFolder.ContainsKey($Folder)) {
+            $SeenFolder[$Folder] = $true
+            $AllFolderList += $Folder
+        }
+    }
+    foreach ($Folder in $WritableFolderInput) {
+        if ($WritableFolderList -notcontains $Folder) {
+            $WritableFolderList += $Folder
         }
     }
 
@@ -228,11 +324,16 @@ Configuration WebServerDsc {
         throw "The -EnableAsp* switches need 'Web-ASP' in -WindowsFeature."
     }
 
+    $PackageKeys = 'Name', 'DisplayName', 'Path', 'Sha256', 'Type', 'Arguments', 'SuccessExitCode'
     $PackageNames = @()
     foreach ($Entry in @($Package | Where-Object { $_ })) {
-        foreach ($Key in 'Name', 'DisplayName', 'Path') {
+        $UnknownKey = @($Entry.Keys | Where-Object { $_ -notin $PackageKeys })
+        if ($UnknownKey.Count -gt 0) {
+            throw "A -Package entry ('$($Entry['Name'])') has unknown key(s): $($UnknownKey -join ', '). Allowed: $($PackageKeys -join ', ')."
+        }
+        foreach ($Key in 'Name', 'DisplayName', 'Path', 'Sha256') {
             if (-not $Entry[$Key]) {
-                throw "A -Package entry is missing the required key '$Key'."
+                throw "A -Package entry ('$($Entry['Name'])') is missing the required key '$Key'."
             }
         }
         if ($Entry.Name -notmatch '^[A-Za-z0-9]+$') {
@@ -242,15 +343,21 @@ Configuration WebServerDsc {
             throw "Package name '$($Entry.Name)' is used more than once."
         }
         $PackageNames += $Entry.Name
+        try {
+            [void][regex]::new([string]$Entry.DisplayName)
+        }
+        catch {
+            throw "Package '$($Entry.Name)': DisplayName is not a valid regular expression: $($_.Exception.Message)"
+        }
         if ($Entry.Path -match '^[A-Za-z][A-Za-z0-9+.-]*://') {
             if ($Entry.Path -notmatch '^https://') {
                 throw "Package '$($Entry.Name)': only https:// URLs are allowed."
             }
-            if (-not $Entry.Sha256) {
-                throw "Package '$($Entry.Name)': Sha256 is required for a download."
-            }
         }
-        if ($Entry.Sha256 -and $Entry.Sha256 -notmatch '^[0-9A-Fa-f]{64}$') {
+        elseif ($Entry.Path -notmatch '^\\\\[^\\]+\\[^\\]+\\' -and $Entry.Path -notmatch '^[A-Za-z]:\\') {
+            throw "Package '$($Entry.Name)': Path must be an https:// URL, a UNC path or a full local path."
+        }
+        if ($Entry.Sha256 -notmatch '^[0-9A-Fa-f]{64}$') {
             throw "Package '$($Entry.Name)': Sha256 must be 64 hexadecimal characters."
         }
         if ($Entry.Type -and $Entry.Type -notin 'Msi', 'Exe') {
@@ -259,8 +366,14 @@ Configuration WebServerDsc {
         if (-not $Entry.Type -and $Entry.Path -notmatch '\.(msi|exe)$') {
             throw "Package '$($Entry.Name)': cannot infer Type from the path; add Type = 'Msi' or 'Exe'."
         }
-        if (($Entry.Type -eq 'Exe' -or $Entry.Path -match '\.exe$') -and -not $Entry.Arguments) {
+        if (($Entry.Type -eq 'Exe' -or (-not $Entry.Type -and $Entry.Path -match '\.exe$')) -and -not $Entry.Arguments) {
             throw "Package '$($Entry.Name)': an EXE needs silent install Arguments (it runs without a desktop)."
+        }
+        try {
+            [void][int[]]@($Entry.SuccessExitCode | Where-Object { $null -ne $_ })
+        }
+        catch {
+            throw "Package '$($Entry.Name)': SuccessExitCode must be one or more whole numbers."
         }
     }
 
@@ -273,6 +386,8 @@ Configuration WebServerDsc {
             DestinationPath = $WorkingPath
             Recurse         = $true
             Force           = $true
+            Checksum        = 'ModifiedDate'
+            MatchSource     = $true
             Credential      = $SourceCredential
         }
 
@@ -298,7 +413,7 @@ Configuration WebServerDsc {
         }
 
         # ---- Windows features ----
-        foreach ($FeatureName in $WindowsFeature) {
+        foreach ($FeatureName in $FeatureList) {
             WindowsFeature $FeatureName {
                 Name   = $FeatureName
                 Ensure = 'Present'
@@ -345,14 +460,15 @@ Configuration WebServerDsc {
                 DSC_LogCustomField {
                     LogFieldName = 'X-Forwarded-For'
                     SourceName   = 'X-Forwarded-For'
-                    SourceType   = 'ResponseHeader'
+                    SourceType   = 'RequestHeader'
                     Ensure       = 'Present'
                 }
             )
             DependsOn            = '[WindowsFeature]Web-Server', '[File]IisLogFolder'
         }
 
-        # ---- Packages (MSI / EXE), SHA256-verified, installed synchronously ----
+        # ---- Packages (MSI / EXE), SHA256-verified, installed one after the other ----
+        $PreviousPackageId = $null
         foreach ($Entry in @($Package | Where-Object { $_ })) {
             $PackageName = [string]$Entry.Name
             $PackageDisplayName = [string]$Entry.DisplayName
@@ -371,7 +487,12 @@ Configuration WebServerDsc {
             $PackageExtension = $PackageType.ToLowerInvariant()
             $PackageDownloadPath = [System.IO.Path]::Combine($PreReqPath, "$PackageName.$PackageExtension")
             $PackageLogFile = [System.IO.Path]::Combine($InstallLogPath, "$PackageName.log")
-            $PackageSuccessCodes = (@(0, 3010, 1641) + @($Entry.SuccessExitCode | Where-Object { $null -ne $_ })) -join ','
+            $PackageSuccessCodes = (@(0, 3010, 1641) + [int[]]@($Entry.SuccessExitCode | Where-Object { $null -ne $_ })) -join ','
+            $PackageDependsOn = @('[File]PreReqFolder', '[File]InstallLogFolder', '[WindowsFeature]Web-Server')
+            if ($PreviousPackageId) {
+                $PackageDependsOn += $PreviousPackageId
+            }
+            $PreviousPackageId = "[Script]Package$PackageName"
 
             Script "Package$PackageName" {
                 GetScript  = {
@@ -400,40 +521,55 @@ Configuration WebServerDsc {
                     $Source = $using:PackageSource
                     $ExpectedHash = $using:PackageSha256
                     $LogFile = $using:PackageLogFile
+                    $DisplayPattern = $using:PackageDisplayName
+                    $ExtraArguments = $using:PackageArguments
                     $InstallerPath = $Source
 
-                    if ($Source -match '^https://') {
+                    if ($Source -match '^https://' -or $Source -match '^\\\\') {
+                        # Not on this computer: copy it here, check the copy, run the copy.
                         $InstallerPath = $using:PackageDownloadPath
                         $IsValid = (Test-Path -LiteralPath $InstallerPath) -and
                         ((Get-FileHash -LiteralPath $InstallerPath -Algorithm SHA256).Hash -eq $ExpectedHash)
                         if (-not $IsValid) {
-                            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
                             $PartialPath = "$InstallerPath.partial"
                             Remove-Item -LiteralPath $PartialPath, $InstallerPath -Force -ErrorAction SilentlyContinue
-                            Write-Verbose "Downloading $Name from $Source"
-                            Invoke-WebRequest -Uri $Source -OutFile $PartialPath -UseBasicParsing
+                            Write-Verbose "$(Get-Date) [$env:COMPUTERNAME] Copying $Name from $Source"
+                            if ($Source -match '^https://') {
+                                [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+                                Invoke-WebRequest -Uri $Source -OutFile $PartialPath -UseBasicParsing
+                            }
+                            else {
+                                Copy-Item -LiteralPath $Source -Destination $PartialPath -Force
+                            }
                             $ActualHash = (Get-FileHash -LiteralPath $PartialPath -Algorithm SHA256).Hash
                             if ($ActualHash -ne $ExpectedHash) {
                                 Remove-Item -LiteralPath $PartialPath -Force
-                                throw "Package '$Name': SHA256 of the download is $ActualHash, expected $ExpectedHash. Not installing."
+                                throw "Package '$Name': SHA256 of the file from '$Source' is $ActualHash, expected $ExpectedHash. Not installing."
                             }
                             Move-Item -LiteralPath $PartialPath -Destination $InstallerPath -Force
                         }
                     }
-                    elseif ($ExpectedHash) {
+                    else {
+                        if (-not (Test-Path -LiteralPath $InstallerPath -PathType Leaf)) {
+                            throw "Package '$Name': installer not found: $InstallerPath"
+                        }
                         $ActualHash = (Get-FileHash -LiteralPath $InstallerPath -Algorithm SHA256).Hash
                         if ($ActualHash -ne $ExpectedHash) {
                             throw "Package '$Name': SHA256 of '$InstallerPath' is $ActualHash, expected $ExpectedHash. Not installing."
                         }
                     }
 
+                    # No -Wait: it would also wait for every program the installer leaves running.
                     if ($using:PackageType -eq 'Msi') {
-                        $ArgumentList = "/i `"$InstallerPath`" /qn /norestart /l*v `"$LogFile`" $($using:PackageArguments)"
-                        $Process = Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList $ArgumentList -Wait -PassThru
+                        $ArgumentList = "/i `"$InstallerPath`" /qn /norestart /l*v `"$LogFile`" $ExtraArguments"
+                        $Process = Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList $ArgumentList -PassThru
                     }
                     else {
-                        $Process = Start-Process -FilePath $InstallerPath -ArgumentList $using:PackageArguments -Wait -PassThru
+                        $Process = Start-Process -FilePath $InstallerPath -ArgumentList $ExtraArguments -PassThru
                     }
+                    # Keeping the handle makes the exit code available after the process ends.
+                    $null = $Process.Handle
+                    $Process.WaitForExit()
 
                     $ExitCode = $Process.ExitCode
                     $SuccessCodes = @(($using:PackageSuccessCodes) -split ',' | ForEach-Object { [int]$_ })
@@ -444,11 +580,22 @@ Configuration WebServerDsc {
                         throw "Package '$Name': installer failed with exit code $ExitCode. MSI log (if any): $LogFile"
                     }
                     if ($ExitCode -eq 3010 -or $ExitCode -eq 1641) {
-                        Write-Verbose "Package '$Name' requires a reboot (exit code $ExitCode)."
+                        Write-Verbose "$(Get-Date) [$env:COMPUTERNAME] Package '$Name' requires a reboot (exit code $ExitCode)."
                         Set-Variable -Name DSCMachineStatus -Scope Global -Value 1
                     }
+
+                    # The same check as TestScript: a pattern that matches nothing would reinstall forever.
+                    $UninstallKeys = @(
+                        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
+                        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+                    )
+                    $Installed = @(Get-ItemProperty -Path $UninstallKeys -ErrorAction SilentlyContinue |
+                            Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -match $DisplayPattern })
+                    if ($Installed.Count -eq 0) {
+                        throw "Package '$Name': the installer ended with exit code $ExitCode, but no installed program matches the DisplayName pattern '$DisplayPattern'. Correct DisplayName in -Package."
+                    }
                 }
-                DependsOn  = '[File]PreReqFolder', '[File]InstallLogFolder'
+                DependsOn  = $PackageDependsOn
             }
         }
 
@@ -459,7 +606,7 @@ Configuration WebServerDsc {
             DestinationPath = $WebRootPath
         }
 
-        foreach ($Folder in @($SiteFolder) + @($WritableFolder) | Where-Object { $_ } | Select-Object -Unique) {
+        foreach ($Folder in $AllFolderList) {
             File "WebRootFolder_$($Folder -replace '[^A-Za-z0-9]', '_')" {
                 Ensure          = 'Present'
                 Type            = 'Directory'
@@ -482,11 +629,14 @@ Configuration WebServerDsc {
         }
 
         $AclRule = @()
-        $AclRule += @($WebRootFullControl | Where-Object { $_ } | ForEach-Object { @{ Principal = $_; Rights = 'FullControl' } })
+        $AclRule += @($FullControlList | ForEach-Object { @{ Principal = $_; Rights = 'FullControl' } })
         $AclRule += @($WebRootModify | Where-Object { $_ } | ForEach-Object { @{ Principal = $_; Rights = 'Modify' } })
         $AclRule += @($WebRootReadAndExecute | Where-Object { $_ } | ForEach-Object { @{ Principal = $_; Rights = 'ReadAndExecute' } })
+        $AclResourceId = @()
         foreach ($Rule in $AclRule) {
-            cNtfsPermissionEntry "WebRoot_$($Rule.Rights)_$($Rule.Principal -replace '[^A-Za-z0-9]', '_')" {
+            $AclResourceName = "WebRoot_$($Rule.Rights)_$($Rule.Principal -replace '[^A-Za-z0-9]', '_')"
+            $AclResourceId += "[cNtfsPermissionEntry]$AclResourceName"
+            cNtfsPermissionEntry $AclResourceName {
                 Ensure                   = 'Present'
                 Path                     = $WebRootPath
                 Principal                = $Rule.Principal
@@ -502,7 +652,17 @@ Configuration WebServerDsc {
             }
         }
 
-        foreach ($Folder in @($WritableFolder | Where-Object { $_ } | Select-Object -Unique)) {
+        if ($DisableWebRootInheritance) {
+            # After the explicit entries exist, so nobody is locked out in between.
+            cNtfsPermissionsInheritance WebRootInheritance {
+                Path              = $WebRootPath
+                Enabled           = $false
+                PreserveInherited = $false
+                DependsOn         = $AclResourceId
+            }
+        }
+
+        foreach ($Folder in $WritableFolderList) {
             foreach ($WriterPrincipal in @($WritableFolderPrincipal | Where-Object { $_ })) {
                 cNtfsPermissionEntry "Writable_$($Folder -replace '[^A-Za-z0-9]', '_')_$($WriterPrincipal -replace '[^A-Za-z0-9]', '_')" {
                     Ensure                   = 'Present'
@@ -548,7 +708,7 @@ Configuration WebServerDsc {
                         $SettingName, $Wanted = $Pair -split '='
                         $Value = Get-WebConfigurationProperty -PSPath 'MACHINE/WEBROOT/APPHOST' -Filter 'system.webServer/asp' -Name $SettingName
                         if ([string][bool]$Value.Value -ne $Wanted) {
-                            Write-Verbose "ASP $SettingName is $([bool]$Value.Value), want $Wanted."
+                            Write-Verbose "$(Get-Date) [$env:COMPUTERNAME] ASP $SettingName is $([bool]$Value.Value), want $Wanted."
                             $InState = $false
                         }
                     }

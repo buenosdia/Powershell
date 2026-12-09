@@ -4,41 +4,54 @@
 .SYNOPSIS
 Enables or disables SChannel protocols, ciphers, hashes and key exchanges, sets the TLS cipher suite order, or sets .NET Framework strong crypto.
 .DESCRIPTION
-Changes local machine registry settings. Run as administrator. Use one parameter set per
-call, or pass action objects through -InputObject for a batch.
+Changes local machine registry settings. Run as administrator (-WhatIf works without).
+Use one parameter set per call, or pass action objects through -InputObject for a batch.
+TlsBaseline.psd1 must be in the same folder; it holds the baseline that
+Get-TlsConfiguration.ps1 and Test-TlsConfiguration.ps1 also use.
 
-Returns one object per registry value checked: Target, RegistryView, PreviousValue,
-NewValue, Changed, RebootRequired and Status (NoChange, Changed or Skipped). Values that
-already match are left alone. SChannel and cipher suite order changes need a reboot;
-changes to the .NET Framework settings need the affected applications (for example IIS)
-to be restarted.
+Returns one object per registry value: Date, ComputerName, Action, Target, RegistryView,
+PreviousValue, NewValue, Changed, RebootRequired, Status (NoChange, Changed or Skipped)
+and Message. Values that already match are left alone. Each protocol side, algorithm or
+suite order is confirmed and written as one unit. SChannel and cipher suite order changes
+need a restart of Windows; the .NET Framework settings need the affected applications
+(for example IIS) to be restarted. A .NET Framework version that isn't installed is skipped.
 
-Safety: the script always refuses, with no override, to:
+Safety: all checks run before anything is written, also with -WhatIf, and there is no
+override. The script always refuses to:
   - disable TLS 1.2, or leave a side with neither TLS 1.2 nor TLS 1.3 enabled;
   - enable TLS 1.3 before Windows Server 2022 / Windows 11 (build 20348);
-  - disable the ECDH key exchange, which forward secrecy and TLS 1.3 depend on;
   - enable SSL 2.0, SSL 3.0, TLS 1.0, TLS 1.1 or DTLS 1.0;
-  - enable NULL, RC4, DES or Triple DES ciphers;
-  - set a cipher suite order that is empty, has names this machine doesn't list in
-    Get-TlsCipherSuite, has no TLS 1.2/1.3 suite, or has NULL, anonymous, export, RC4,
-    DES, 3DES or MD5 suites.
-To check the current settings without changing anything, use Test-TlsConfiguration.ps1.
-To use a supported suite
-that is currently disabled, enable it first with Enable-TlsCipherSuite. All checks run
-before anything is written, also with -WhatIf. Use -Confirm:$false to skip the prompt.
+  - enable NULL, DES, RC2, RC4 or Triple DES ciphers;
+  - disable the AES 128/128 or AES 256/256 cipher, the SHA256 or SHA384 hash, or the
+    ECDH key exchange;
+  - use a cipher, hash or key exchange name that isn't an SChannel key name;
+  - set a cipher suite order that is empty, has duplicates or names this Windows version
+    doesn't know, has no certificate-authenticated TLS 1.2 suite, has NULL, anonymous,
+    export, RC2, RC4, DES, 3DES or MD5 suites, or (Policy) is longer than 1023 characters;
+  - make any change after which no TLS 1.2 suite in the effective order would still have
+    its cipher, hash and key exchange enabled;
+  - set a .NET Framework strong crypto value to Disabled.
+An order without an RSA-authenticated TLS 1.2 suite is allowed for servers that only use
+ECDSA certificates, but gives a warning: TLS 1.2 connections that involve an RSA
+certificate (RDP, WinRM over HTTPS, most web servers) would fail.
 
--CipherSuitePreset ForwardSecrecy builds the order from the suites Get-TlsCipherSuite lists
-on this machine: TLS 1.3 suites first (Server 2022 / Windows 11 and later), then TLS 1.2
-ECDHE suites with AES-GCM or ChaCha20. TLS_RSA_* and DHE suites are left out, so clients
-that only support those (for example unpatched Windows 7, old Java, or tools that decrypt
-traffic with the server's private key) can no longer connect. Check with -WhatIf first.
+-CipherSuitePreset ForwardSecrecy builds the order from the suites that are enabled now
+(Get-TlsCipherSuite): TLS 1.3 suites first, then TLS 1.2 ECDHE suites with AES-GCM, each
+group followed by its ChaCha20-Poly1305 suites. ChaCha20 suites that this Windows version
+knows are added even when they are off (Windows ships them off; Server 2022 has only the
+TLS 1.3 one). Apart from those, the preset only narrows the list: any other suite that is
+off stays off (name it in -CipherSuiteOrder to use it). So -IncludeCbc has no effect once an
+earlier preset removed the CBC suites. TLS_RSA_* and DHE suites are left out, so clients that only support those (for example
+unpatched Windows 7, old Java, or tools that decrypt traffic with the server's private
+key) can no longer connect. Check with -WhatIf first. An explicit -CipherSuiteOrder may
+contain secure suites without forward secrecy (TLS_RSA_*), which Test-TlsConfiguration.ps1
+reports as non-compliant.
 
-Input objects (hashtables or objects) use these shapes; State is always required:
-  @{ Type='Protocol';    Name='TLS 1.0'; Side='Both'; State='Disabled' }
-  @{ Type='Cipher';      Name='RC4 128/128'; State='Disabled' }      (also Hash, KeyExchange)
-  @{ Type='CipherOrder'; Suites=@('TLS_AES_256_GCM_SHA384', ...); Scope='Local' }
-  @{ Type='CipherOrder'; Preset='ForwardSecrecy'; IncludeCbc=$false; Scope='Local' }
-  @{ Type='DotNet';      Name='SchUseStrongCrypto'; State='Enabled'; Frameworks=@('v4.0.30319'); Bitness=@('64','32') }
+Rollback: save the output. PreviousValue of the Functions row is the old order; restore it with
+  -CipherSuiteOrder ($Old.PreviousValue -split ',') -Scope <same scope>
+after removing any suite the script refuses (default Windows orders contain NULL suites).
+If PreviousValue of a Policy order was empty, use -RemovePolicyCipherSuiteOrder instead.
+Names are accepted in any casing and written the way Windows spells them.
 .PARAMETER Protocol
 SChannel protocols to change, with -Side and -State.
 .PARAMETER Side
@@ -48,9 +61,9 @@ Enabled or Disabled. Required; there is no default.
 .PARAMETER Cipher
 SChannel cipher key names, for example 'RC4 128/128' or 'Triple DES 168'.
 .PARAMETER Hash
-SChannel hash key names, for example 'MD5'.
+SChannel hash key names: MD5, SHA, SHA256, SHA384 or SHA512.
 .PARAMETER KeyExchange
-SChannel key exchange key names, for example 'PKCS' or 'Diffie-Hellman'.
+SChannel key exchange key names: PKCS, Diffie-Hellman or ECDH.
 .PARAMETER CipherSuiteOrder
 Complete ordered list of cipher suites to allow. Suites not listed are not offered.
 .PARAMETER CipherSuitePreset
@@ -61,16 +74,24 @@ after the AEAD suites, for older clients. CBC suites with SHA-1 are never includ
 .PARAMETER Scope
 Local (default) writes the local SSL configuration; Policy writes the Group Policy location,
 which overrides Local and may be replaced by the next Group Policy refresh.
+.PARAMETER RemovePolicyCipherSuiteOrder
+Deletes the Policy cipher suite order, so the Local order applies again. Refused if the
+Local order has no usable TLS 1.2 suite.
 .PARAMETER DotNetStrongCrypto
-Enabled or Disabled for the .NET Framework values named in -DotNetSetting.
+Enabled, for the .NET Framework values named in -DotNetSetting. Disabled is refused.
 .PARAMETER DotNetSetting
 SchUseStrongCrypto, SystemDefaultTlsVersions, or both (default).
 .PARAMETER FrameworkVersion
-Registry versions of the .NET Framework to change (default v4.0.30319).
+Registry versions of the .NET Framework to change (default v4.0.30319 and v2.0.50727).
 .PARAMETER Bitness
 Registry views to change for .NET: 64, 32, or both (default).
 .PARAMETER InputObject
-Action objects for batch use; see the description for their shape.
+Action objects (hashtables or objects) for batch use. State is required except for CipherOrder:
+  @{ Type='Protocol';    Name='TLS 1.0'; Side='Both'; State='Disabled' }
+  @{ Type='Cipher';      Name='RC4 128/128'; State='Disabled' }      (also Hash, KeyExchange)
+  @{ Type='CipherOrder'; Suites=@('TLS_AES_256_GCM_SHA384', ...); Scope='Local' }
+  @{ Type='CipherOrder'; Preset='ForwardSecrecy'; IncludeCbc=$false; Scope='Local' }
+  @{ Type='DotNet';      Name='SchUseStrongCrypto'; State='Enabled'; Frameworks=@('v4.0.30319'); Bitness=@('64','32') }
 .EXAMPLE
 .\Set-TlsConfiguration.ps1 -Protocol 'SSL 3.0', 'TLS 1.0', 'TLS 1.1' -State Disabled -WhatIf
 .EXAMPLE
@@ -78,7 +99,8 @@ Action objects for batch use; see the description for their shape.
 .EXAMPLE
 .\Set-TlsConfiguration.ps1 -DotNetStrongCrypto Enabled -WhatIf
 .EXAMPLE
-.\Set-TlsConfiguration.ps1 -CipherSuitePreset ForwardSecrecy -WhatIf
+$Result = .\Set-TlsConfiguration.ps1 -CipherSuitePreset ForwardSecrecy -Confirm:$false
+$Result | Export-Clixml .\tls-before.xml    # PreviousValue is needed for a rollback
 .EXAMPLE
 $Actions = @(
     @{ Type = 'Protocol'; Name = 'TLS 1.0'; Side = 'Both'; State = 'Disabled' }
@@ -105,15 +127,15 @@ param(
     [string]$State,
 
     [Parameter(Mandatory, ParameterSetName = 'Cipher')]
-    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9 ./_-]*$')]
+    [ValidateNotNullOrEmpty()]
     [string[]]$Cipher,
 
     [Parameter(Mandatory, ParameterSetName = 'Hash')]
-    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9 ./_-]*$')]
+    [ValidateNotNullOrEmpty()]
     [string[]]$Hash,
 
     [Parameter(Mandatory, ParameterSetName = 'KeyExchange')]
-    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9 ./_-]*$')]
+    [ValidateNotNullOrEmpty()]
     [string[]]$KeyExchange,
 
     [Parameter(Mandatory, ParameterSetName = 'CipherSuiteOrder')]
@@ -132,6 +154,9 @@ param(
     [ValidateSet('Local', 'Policy')]
     [string]$Scope = 'Local',
 
+    [Parameter(Mandatory, ParameterSetName = 'RemovePolicyOrder')]
+    [switch]$RemovePolicyCipherSuiteOrder,
+
     [Parameter(Mandatory, ParameterSetName = 'DotNet')]
     [ValidateSet('Enabled', 'Disabled')]
     [string]$DotNetStrongCrypto,
@@ -142,7 +167,7 @@ param(
 
     [Parameter(ParameterSetName = 'DotNet')]
     [ValidatePattern('^v\d+\.\d+\.\d+$')]
-    [string[]]$FrameworkVersion = @('v4.0.30319'),
+    [string[]]$FrameworkVersion = @('v4.0.30319', 'v2.0.50727'),
 
     [Parameter(ParameterSetName = 'DotNet')]
     [ValidateSet('64', '32')]
@@ -157,91 +182,92 @@ begin {
     $ErrorActionPreference = 'Stop'
     Set-StrictMode -Version 2.0
 
+    function Write-VerboseLog {
+        # Verbose text with the date and computer name, so logs from several servers can be merged.
+        param([string]$Message)
+        Write-Verbose "$(Get-Date) [$env:COMPUTERNAME] $Message"
+    }
+
+    function Assert-Administrator {
+        $Principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+        if (-not $Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw 'Run this script as administrator: it writes TLS settings under HKEY_LOCAL_MACHINE. Nothing was changed.'
+        }
+    }
+
+    $BaselinePath = Join-Path $PSScriptRoot 'TlsBaseline.psd1'
+    if (-not (Test-Path -LiteralPath $BaselinePath)) {
+        throw "TlsBaseline.psd1 was not found next to this script ($BaselinePath)."
+    }
+    $Baseline = Import-PowerShellDataFile -LiteralPath $BaselinePath
+
     # The .NET registry API is used instead of the registry provider because SChannel cipher key
     # names contain '/' (for example 'RC4 128/128') and the 64-bit and 32-bit views must be explicit.
     $SchannelRoot = 'SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL'
     $PolicySslPath = 'SOFTWARE\Policies\Microsoft\Cryptography\Configuration\SSL\00010002'
     $LocalSslPath = 'SYSTEM\CurrentControlSet\Control\Cryptography\Configuration\Local\SSL\00010002'
-    $ProtocolNames = @('SSL 2.0', 'SSL 3.0', 'TLS 1.0', 'TLS 1.1', 'TLS 1.2', 'TLS 1.3', 'DTLS 1.0', 'DTLS 1.2')
-    $AlgorithmNamePattern = '^[A-Za-z0-9][A-Za-z0-9 ./_-]*$'
+    # Every cipher suite the SChannel provider of this Windows version implements, enabled or not.
+    $ProviderSslPath = 'SYSTEM\CurrentControlSet\Control\Cryptography\Providers\Microsoft SSL Protocol Provider\UM\00010002'
     $SuiteNamePattern = '^(TLS|SSL)_[A-Za-z0-9_]+$'
+    $KnownAlgorithms = @{
+        Ciphers               = @($Baseline.KnownCiphers)
+        Hashes                = @($Baseline.KnownHashes)
+        KeyExchangeAlgorithms = @($Baseline.KnownKeyExchanges)
+    }
+    $ProtectedAlgorithms = @{
+        Ciphers               = @($Baseline.ProtectedCiphers)
+        Hashes                = @($Baseline.ProtectedHashes)
+        KeyExchangeAlgorithms = @($Baseline.ProtectedKeyExchanges)
+    }
+    $AlgorithmLabels = @{ Ciphers = 'cipher'; Hashes = 'hash'; KeyExchangeAlgorithms = 'key exchange' }
 
-    $Plan = New-Object System.Collections.Generic.List[object]
+    $PlanActions = New-Object System.Collections.Generic.List[object]
     $ProtocolRequests = New-Object System.Collections.Generic.List[object]
     $SuiteRequests = New-Object System.Collections.Generic.List[object]
     $AlgorithmRequests = New-Object System.Collections.Generic.List[object]
-    # Never allowed to be enabled or offered.
-    # Deprecated protocols (RFC 8996) and broken or weak ciphers (Sweet32 for Triple DES).
-    $InsecureProtocols = @('SSL 2.0', 'SSL 3.0', 'TLS 1.0', 'TLS 1.1', 'DTLS 1.0')
-    $InsecureCipherPattern = '^(NULL|RC4|DES|Triple DES)'
-    $InsecureSuitePattern = '_(NULL|anon|EXPORT\d*|RC4|DES|3DES)_|_MD5$|_DES40_|_NULL$'
-    # TLS 1.3 is supported from Windows Server 2022 / Windows 11.
-    $Tls13MinimumBuild = 20348
-    $EcdhSubKey = "$SchannelRoot\KeyExchangeAlgorithms\ECDH"
+    $DotNetRequests = New-Object System.Collections.Generic.List[object]
+    $PolicyRemovalRequests = New-Object System.Collections.Generic.List[object]
+    $SuiteCatalog = $null
+    $AdministratorChecked = $false
 
     function Get-OsBuildNumber {
         [System.Environment]::OSVersion.Version.Build
     }
 
-    function Get-ForwardSecrecySuiteList {
-        # Picks forward-secret suites from what this OS lists, keeping the OS order within each group.
-        param([bool]$AllowCbc)
-
-        if (-not (Get-Command -Name Get-TlsCipherSuite -ErrorAction SilentlyContinue)) {
-            throw 'Get-TlsCipherSuite is not available, so the ForwardSecrecy preset cannot be built on this machine.'
-        }
-        $Tls13Suites = New-Object System.Collections.Generic.List[string]
-        $AeadSuites = New-Object System.Collections.Generic.List[string]
-        $CbcSuites = New-Object System.Collections.Generic.List[string]
-        $SeenSuites = @{}
-        foreach ($Suite in (Get-TlsCipherSuite)) {
-            $SuiteName = [string]$Suite.Name
-            if ($SeenSuites.ContainsKey($SuiteName) -or $SuiteName -match $InsecureSuitePattern) {
-                continue
-            }
-            $SeenSuites[$SuiteName] = $true
-            if ($SuiteName -match '^TLS_(AES_(128|256)_GCM|CHACHA20_POLY1305)_SHA(256|384)$') {
-                $Tls13Suites.Add($SuiteName)
-            }
-            elseif ($SuiteName -match '^TLS_ECDHE_(ECDSA|RSA)_WITH_(AES_(128|256)_GCM_SHA(256|384)|CHACHA20_POLY1305_SHA256)$') {
-                $AeadSuites.Add($SuiteName)
-            }
-            elseif ($AllowCbc -and $SuiteName -match '^TLS_ECDHE_(ECDSA|RSA)_WITH_AES_(128|256)_CBC_SHA(256|384)$') {
-                $CbcSuites.Add($SuiteName)
-            }
-        }
-        if ($AeadSuites.Count + $CbcSuites.Count -eq 0) {
-            throw 'This machine lists no TLS 1.2 ECDHE suite, so the ForwardSecrecy preset would leave TLS 1.2 clients without a suite. Enable one with Enable-TlsCipherSuite first.'
-        }
-        $SuiteList = [string[]](@($Tls13Suites) + @($AeadSuites) + @($CbcSuites))
-        Write-Verbose "ForwardSecrecy suite order: $($SuiteList -join ', ')"
-        , $SuiteList
-    }
-
-    function Read-TlsRegistryValue {
-        # Returns Exists, Kind and Value (DWORDs as unsigned [long]) for one HKLM value.
-        param([string]$View, [string]$SubKey, [string]$ValueName)
+    function Open-TlsBaseKey {
+        param([string]$View)
 
         $RegistryView = [Microsoft.Win32.RegistryView]::Registry64
         if ($View -eq '32') {
             $RegistryView = [Microsoft.Win32.RegistryView]::Registry32
         }
-        $BaseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $RegistryView)
+        [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $RegistryView)
+    }
+
+    function Read-TlsRegistryValue {
+        # Returns KeyExists, Exists, Kind, Value (DWORDs as unsigned [long]) and Raw for one HKLM value.
+        param([string]$View, [string]$SubKey, [string]$ValueName)
+
+        $BaseKey = Open-TlsBaseKey -View $View
         $Key = $null
         try {
             $Key = $BaseKey.OpenSubKey($SubKey, $false)
-            if ($null -eq $Key -or $Key.GetValueNames() -notcontains $ValueName) {
-                return [pscustomobject]@{ Exists = $false; Kind = $null; Value = $null }
+            if ($null -eq $Key) {
+                return [pscustomobject]@{ KeyExists = $false; Exists = $false; Kind = $null; Value = $null; Raw = $null }
+            }
+            if ($Key.GetValueNames() -notcontains $ValueName) {
+                return [pscustomobject]@{ KeyExists = $true; Exists = $false; Kind = $null; Value = $null; Raw = $null }
             }
             $Kind = [string]$Key.GetValueKind($ValueName)
             $Raw = $Key.GetValue($ValueName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $Value = $Raw
             if ($Raw -is [int]) {
-                $Raw = [long]$Raw
-                if ($Raw -lt 0) {
-                    $Raw += 4294967296
+                $Value = [long]$Raw
+                if ($Value -lt 0) {
+                    $Value += 4294967296
                 }
             }
-            return [pscustomobject]@{ Exists = $true; Kind = $Kind; Value = $Raw }
+            return [pscustomobject]@{ KeyExists = $true; Exists = $true; Kind = $Kind; Value = $Value; Raw = $Raw }
         }
         finally {
             if ($null -ne $Key) {
@@ -252,16 +278,20 @@ begin {
     }
 
     function Write-TlsRegistryValue {
-        # Creates the key if needed and writes one HKLM value. Kind is DWord, String or MultiString.
+        # Writes one HKLM value, creating the key if needed. Kind is DWord, String, MultiString or
+        # Delete (removes the value).
         param([string]$View, [string]$SubKey, [string]$ValueName, [string]$Kind, $Value)
 
-        $RegistryView = [Microsoft.Win32.RegistryView]::Registry64
-        if ($View -eq '32') {
-            $RegistryView = [Microsoft.Win32.RegistryView]::Registry32
-        }
-        $BaseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $RegistryView)
+        $BaseKey = Open-TlsBaseKey -View $View
         $Key = $null
         try {
+            if ($Kind -eq 'Delete') {
+                $Key = $BaseKey.OpenSubKey($SubKey, $true)
+                if ($null -ne $Key) {
+                    $Key.DeleteValue($ValueName, $false)
+                }
+                return
+            }
             $Key = $BaseKey.CreateSubKey($SubKey, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree)
             if ($null -eq $Key) {
                 throw "Could not open HKLM\$SubKey for writing."
@@ -290,6 +320,28 @@ begin {
         }
     }
 
+    function Restore-TlsRegistryValue {
+        # Puts back what Read-TlsRegistryValue saw, after a later write in the same action failed.
+        param($Item)
+
+        if (-not $Item.Current.Exists) {
+            Write-TlsRegistryValue -View $Item.View -SubKey $Item.SubKey -ValueName $Item.ValueName -Kind 'Delete' -Value $null
+            return
+        }
+        $BaseKey = Open-TlsBaseKey -View $Item.View
+        $Key = $null
+        try {
+            $Key = $BaseKey.CreateSubKey($Item.SubKey, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree)
+            $Key.SetValue($Item.ValueName, $Item.Current.Raw, [Microsoft.Win32.RegistryValueKind]$Item.Current.Kind)
+        }
+        finally {
+            if ($null -ne $Key) {
+                $Key.Dispose()
+            }
+            $BaseKey.Dispose()
+        }
+    }
+
     function Get-RegistryPathText {
         param([string]$View, [string]$SubKey)
 
@@ -299,107 +351,308 @@ begin {
         'HKLM:\' + $SubKey
     }
 
-    function Add-PlanItem {
-        param([string]$View, [string]$SubKey, [string]$ValueName, [string]$Kind, $Desired, [bool]$NeedsReboot)
+    function ConvertTo-PlanItem {
+        param([string]$View, [string]$SubKey, [string]$ValueName, [string]$Kind, $Desired, [bool]$RequireKey = $false)
 
-        $Plan.Add([pscustomobject]@{
-                Id             = "$View|$SubKey|$ValueName".ToUpperInvariant()
-                View           = $View
-                SubKey         = $SubKey
-                ValueName      = $ValueName
-                Kind           = $Kind
-                Desired        = $Desired
-                NeedsReboot    = $NeedsReboot
-                Target         = (Get-RegistryPathText -View $View -SubKey $SubKey) + "\$ValueName"
-            })
+        [pscustomobject]@{
+            Id         = "$View|$SubKey|$ValueName".ToUpperInvariant()
+            View       = $View
+            SubKey     = $SubKey
+            ValueName  = $ValueName
+            Kind       = $Kind
+            Desired    = $Desired
+            RequireKey = $RequireKey
+            Target     = (Get-RegistryPathText -View $View -SubKey $SubKey) + "\$ValueName"
+            Current    = $null
+        }
     }
 
-    function Assert-AlgorithmName {
-        param([string]$AlgorithmName)
+    function Add-PlanAction {
+        # One action is confirmed and written as a unit.
+        param([string]$Label, [object[]]$Items, [bool]$NeedsReboot)
 
-        if ([string]::IsNullOrWhiteSpace($AlgorithmName) -or $AlgorithmName -notmatch $AlgorithmNamePattern) {
-            throw "Invalid SChannel algorithm name '$AlgorithmName'. Use the key name only, for example 'RC4 128/128' (no '\')."
+        $PlanActions.Add([pscustomobject]@{ Label = $Label; Items = @($Items); NeedsReboot = $NeedsReboot })
+    }
+
+    function ConvertTo-SuiteList {
+        # Turns a Functions registry value (REG_MULTI_SZ, or one comma-separated string) into names.
+        param($Value)
+
+        if ($null -eq $Value) {
+            return
         }
+        @($Value) | ForEach-Object { ([string]$_) -split '[,\s]+' } | Where-Object { $_ }
+    }
+
+    function Get-SuiteCatalog {
+        # Suite names this machine knows, keyed without regard to case, with the Windows spelling as
+        # the value: the provider's list, the enabled list, and the current Local and Policy orders.
+        if ($null -ne $Script:SuiteCatalog) {
+            return $Script:SuiteCatalog
+        }
+        $Catalog = New-Object System.Collections.Specialized.OrderedDictionary -ArgumentList ([System.StringComparer]::OrdinalIgnoreCase)
+        $Names = New-Object System.Collections.Generic.List[string]
+        foreach ($Name in @(ConvertTo-SuiteList (Read-TlsRegistryValue -View '64' -SubKey $ProviderSslPath -ValueName 'Functions').Value)) {
+            $Names.Add($Name)
+        }
+        if (Get-Command -Name Get-TlsCipherSuite -ErrorAction SilentlyContinue) {
+            foreach ($EnabledSuite in (Get-TlsCipherSuite)) {
+                $Names.Add([string]$EnabledSuite.Name)
+            }
+        }
+        foreach ($SubKey in @($LocalSslPath, $PolicySslPath)) {
+            foreach ($Name in @(ConvertTo-SuiteList (Read-TlsRegistryValue -View '64' -SubKey $SubKey -ValueName 'Functions').Value)) {
+                $Names.Add($Name)
+            }
+        }
+        foreach ($Name in $Names) {
+            if ($Name -match $SuiteNamePattern -and -not $Catalog.Contains($Name)) {
+                $Catalog.Add($Name, $Name)
+            }
+        }
+        Write-VerboseLog "Cipher suites known on this machine: $($Catalog.Count)"
+        $Script:SuiteCatalog = $Catalog
+        $Catalog
+    }
+
+    function Get-SuiteInfo {
+        # What a suite needs, from its name: protocol, certificate type and the SCHANNEL keys it uses.
+        param([string]$SuiteName)
+
+        $IsTls13 = ($SuiteName -match '^TLS_(AES|CHACHA20)_') -and ($SuiteName -notmatch '_WITH_')
+        $Authentication = 'Other'
+        if ($IsTls13) {
+            $Authentication = 'Any'
+        }
+        elseif ($SuiteName -match '^TLS_(ECDHE_|DHE_)?RSA_') {
+            $Authentication = 'RSA'
+        }
+        elseif ($SuiteName -match '^TLS_ECDHE_ECDSA_') {
+            $Authentication = 'ECDSA'
+        }
+        $Keys = New-Object System.Collections.Generic.List[string]
+        foreach ($GroupKey in @('KeyExchangeAlgorithms', 'Ciphers', 'Hashes')) {
+            foreach ($Entry in @($Baseline.SuiteKeyMap[$GroupKey])) {
+                if ($SuiteName -match $Entry.Pattern) {
+                    if ($Entry.Key) {
+                        $Keys.Add("$GroupKey\$($Entry.Key)")
+                    }
+                    break
+                }
+            }
+        }
+        [pscustomobject]@{
+            Name           = $SuiteName
+            IsTls13        = $IsTls13
+            IsTls12        = (-not $IsTls13) -and ($SuiteName -match '^TLS_.+_WITH_')
+            Authentication = $Authentication
+            IsInsecure     = ($SuiteName -match $Baseline.InsecureSuitePattern)
+            SchannelKeys   = $Keys.ToArray()
+        }
+    }
+
+    function Get-ForwardSecrecySuiteList {
+        # Picks the baseline suites from the suites that are enabled now (Get-TlsCipherSuite), keeping
+        # their order within each group. The one exception to "only narrows": ChaCha20-Poly1305 suites
+        # that this Windows version knows are added after the AES-GCM suites of their group, even when
+        # they are off (Windows ships TLS_CHACHA20_POLY1305_SHA256 disabled). Nothing else is switched on.
+        param([bool]$AllowCbc)
+
+        if (-not (Get-Command -Name Get-TlsCipherSuite -ErrorAction SilentlyContinue)) {
+            throw 'Get-TlsCipherSuite is not available, so the ForwardSecrecy preset cannot be built on this machine.'
+        }
+        $Candidates = @(foreach ($EnabledSuite in (Get-TlsCipherSuite)) { [string]$EnabledSuite.Name })
+        $Tls13Suites = New-Object System.Collections.Generic.List[string]
+        $AeadSuites = New-Object System.Collections.Generic.List[string]
+        $CbcSuites = New-Object System.Collections.Generic.List[string]
+        $SeenSuites = @{}
+        foreach ($SuiteName in $Candidates) {
+            if ($SeenSuites.ContainsKey($SuiteName) -or $SuiteName -match $Baseline.InsecureSuitePattern) {
+                continue
+            }
+            $SeenSuites[$SuiteName] = $true
+            if ($SuiteName -match $Baseline.Tls13SuitePattern) {
+                $Tls13Suites.Add($SuiteName)
+            }
+            elseif ($SuiteName -match $Baseline.AeadSuitePattern) {
+                $AeadSuites.Add($SuiteName)
+            }
+            elseif ($AllowCbc -and $SuiteName -match $Baseline.CbcSuitePattern) {
+                $CbcSuites.Add($SuiteName)
+            }
+        }
+        $Catalog = Get-SuiteCatalog
+        foreach ($SuiteName in @($Catalog.Values)) {
+            if ($SuiteName -notmatch '_CHACHA20_POLY1305_' -or $SeenSuites.ContainsKey($SuiteName)) {
+                continue
+            }
+            $SeenSuites[$SuiteName] = $true
+            if ($SuiteName -match $Baseline.Tls13SuitePattern) {
+                $Tls13Suites.Add($SuiteName)
+                Write-VerboseLog "ForwardSecrecy preset adds $SuiteName, which is known to this Windows version but not enabled."
+            }
+            elseif ($SuiteName -match $Baseline.AeadSuitePattern) {
+                $AeadSuites.Add($SuiteName)
+                Write-VerboseLog "ForwardSecrecy preset adds $SuiteName, which is known to this Windows version but not enabled."
+            }
+        }
+        if ($AeadSuites.Count + $CbcSuites.Count -eq 0) {
+            throw 'No TLS 1.2 ECDHE suite is enabled, so the ForwardSecrecy preset would leave TLS 1.2 clients without a suite. Enable one with Enable-TlsCipherSuite first.'
+        }
+        $SuiteList = [string[]](@($Tls13Suites) + @($AeadSuites) + @($CbcSuites))
+        Write-VerboseLog "ForwardSecrecy suite order: $($SuiteList -join ', ')"
+        , $SuiteList
+    }
+
+    function Resolve-AlgorithmName {
+        # Trims the name and returns the SChannel key name as Windows spells it. Windows ignores any
+        # other key name, so an unknown name would report a change that does nothing.
+        param([string]$GroupKey, [string]$AlgorithmName)
+
+        $Trimmed = ([string]$AlgorithmName).Trim()
+        $Match = @($KnownAlgorithms[$GroupKey] | Where-Object { $_ -eq $Trimmed }) | Select-Object -First 1
+        if (-not $Match) {
+            throw "Unknown SChannel $($AlgorithmLabels[$GroupKey]) name '$AlgorithmName'. Valid: $($KnownAlgorithms[$GroupKey] -join ', ')."
+        }
+        [string]$Match
+    }
+
+    function ConvertTo-StrictBoolean {
+        # Accepts a real boolean or switch, or the text true/false. Anything else is an error, because
+        # PowerShell would turn any non-empty text, including 'False', into $true.
+        param($Value, [string]$FieldName)
+
+        if ($null -eq $Value) {
+            return $false
+        }
+        if ($Value -is [bool]) {
+            return $Value
+        }
+        if ($Value -is [switch]) {
+            return $Value.IsPresent
+        }
+        $Text = ([string]$Value).Trim()
+        if ($Text -eq 'true') {
+            return $true
+        }
+        if ($Text -eq 'false' -or $Text -eq '') {
+            return $false
+        }
+        throw "$FieldName must be `$true or `$false (or the text true/false); got '$Value'."
     }
 
     function Add-ProtocolAction {
         param([string]$ProtocolName, [string]$SideName, [string]$DesiredState)
 
-        if ($ProtocolNames -notcontains $ProtocolName) {
-            throw "Unknown protocol '$ProtocolName'. Valid: $($ProtocolNames -join ', ')."
+        $CanonicalProtocol = @($Baseline.ProtocolNames | Where-Object { $_ -eq $ProtocolName.Trim() }) | Select-Object -First 1
+        if (-not $CanonicalProtocol) {
+            throw "Unknown protocol '$ProtocolName'. Valid: $($Baseline.ProtocolNames -join ', ')."
         }
-        if (@('Client', 'Server', 'Both') -notcontains $SideName) {
+        $CanonicalSide = @(@('Client', 'Server', 'Both') | Where-Object { $_ -eq $SideName.Trim() }) | Select-Object -First 1
+        if (-not $CanonicalSide) {
             throw "Invalid Side '$SideName'. Valid: Client, Server, Both."
         }
-        $Sides = @($SideName)
-        if ($SideName -eq 'Both') {
+        $Sides = @($CanonicalSide)
+        if ($CanonicalSide -eq 'Both') {
             $Sides = @('Client', 'Server')
         }
         $EnabledValue = [long]1
         $DisabledByDefaultValue = [long]0
+        $StateName = 'Enabled'
         if ($DesiredState -eq 'Disabled') {
             $EnabledValue = [long]0
             $DisabledByDefaultValue = [long]1
+            $StateName = 'Disabled'
         }
         foreach ($SideItem in $Sides) {
-            $SubKey = "$SchannelRoot\Protocols\$ProtocolName\$SideItem"
-            Add-PlanItem -View '64' -SubKey $SubKey -ValueName 'Enabled' -Kind 'DWord' -Desired $EnabledValue -NeedsReboot $true
-            Add-PlanItem -View '64' -SubKey $SubKey -ValueName 'DisabledByDefault' -Kind 'DWord' -Desired $DisabledByDefaultValue -NeedsReboot $true
-            $ProtocolRequests.Add([pscustomobject]@{ Protocol = $ProtocolName; Side = $SideItem; State = $DesiredState })
+            $SubKey = "$SchannelRoot\Protocols\$CanonicalProtocol\$SideItem"
+            $Items = @(
+                (ConvertTo-PlanItem -View '64' -SubKey $SubKey -ValueName 'Enabled' -Kind 'DWord' -Desired $EnabledValue),
+                (ConvertTo-PlanItem -View '64' -SubKey $SubKey -ValueName 'DisabledByDefault' -Kind 'DWord' -Desired $DisabledByDefaultValue)
+            )
+            Add-PlanAction -Label "SChannel protocol $CanonicalProtocol $SideItem -> $StateName" -Items $Items -NeedsReboot $true
+            $ProtocolRequests.Add([pscustomobject]@{ Protocol = [string]$CanonicalProtocol; Side = $SideItem; State = $StateName })
         }
     }
 
     function Add-AlgorithmAction {
         param([string]$GroupKey, [string]$AlgorithmName, [string]$DesiredState)
 
-        Assert-AlgorithmName -AlgorithmName $AlgorithmName
+        $CanonicalName = Resolve-AlgorithmName -GroupKey $GroupKey -AlgorithmName $AlgorithmName
         $EnabledValue = [long]4294967295
+        $StateName = 'Enabled'
         if ($DesiredState -eq 'Disabled') {
             $EnabledValue = [long]0
+            $StateName = 'Disabled'
         }
-        Add-PlanItem -View '64' -SubKey "$SchannelRoot\$GroupKey\$AlgorithmName" -ValueName 'Enabled' -Kind 'DWord' -Desired $EnabledValue -NeedsReboot $true
-        $AlgorithmRequests.Add([pscustomobject]@{ Group = $GroupKey; Name = $AlgorithmName; State = $DesiredState })
+        $Item = ConvertTo-PlanItem -View '64' -SubKey "$SchannelRoot\$GroupKey\$CanonicalName" -ValueName 'Enabled' -Kind 'DWord' -Desired $EnabledValue
+        Add-PlanAction -Label "SChannel $($AlgorithmLabels[$GroupKey]) $CanonicalName -> $StateName" -Items @($Item) -NeedsReboot $true
+        $AlgorithmRequests.Add([pscustomobject]@{ Group = $GroupKey; Name = $CanonicalName; State = $StateName })
     }
 
     function Add-SuiteOrderAction {
         param([string[]]$Suites, [string]$SuiteScope, [string]$PresetName = '')
 
-        $SuiteList = @($Suites | ForEach-Object { if ($null -ne $_) { $_.Trim() } })
-        if ($SuiteList.Count -eq 0 -or @($SuiteList | Where-Object { -not $_ }).Count -gt 0) {
+        $Requested = @($Suites | ForEach-Object { if ($null -ne $_) { $_.Trim() } })
+        if ($Requested.Count -eq 0 -or @($Requested | Where-Object { -not $_ }).Count -gt 0) {
             throw 'The cipher suite order must contain at least one suite and no empty names.'
         }
-        foreach ($Suite in $SuiteList) {
+        $Catalog = Get-SuiteCatalog
+        $SuiteList = New-Object System.Collections.Generic.List[string]
+        $UnknownSuites = New-Object System.Collections.Generic.List[string]
+        foreach ($Suite in $Requested) {
             if ($Suite -notmatch $SuiteNamePattern) {
                 throw "Invalid cipher suite name '$Suite'. Expected a name such as TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384."
+            }
+            if ($Catalog.Contains($Suite)) {
+                # Written the way Windows spells it, whatever casing was typed.
+                $SuiteList.Add([string]$Catalog[$Suite])
+            }
+            else {
+                $SuiteList.Add($Suite)
+                $UnknownSuites.Add($Suite)
             }
         }
         $Duplicates = @($SuiteList | Group-Object | Where-Object { $_.Count -gt 1 } | ForEach-Object { $_.Name })
         if ($Duplicates.Count -gt 0) {
             throw "Duplicate cipher suite names: $($Duplicates -join ', ')."
         }
-        if (@('Local', 'Policy') -notcontains $SuiteScope) {
+        $CanonicalScope = @(@('Local', 'Policy') | Where-Object { $_ -eq $SuiteScope.Trim() }) | Select-Object -First 1
+        if (-not $CanonicalScope) {
             throw "Invalid Scope '$SuiteScope'. Valid: Local, Policy."
         }
-        if ($SuiteScope -eq 'Policy') {
+        $Text = $SuiteList -join ','
+        if ($CanonicalScope -eq 'Policy') {
             # Group Policy stores the list as one comma-separated REG_SZ.
-            $Text = $SuiteList -join ','
-            if ($Text.Length -gt 1023) {
-                Write-Warning 'The policy cipher suite list is longer than 1023 characters; Windows may ignore the extra suites.'
-            }
-            Add-PlanItem -View '64' -SubKey $PolicySslPath -ValueName 'Functions' -Kind 'String' -Desired $Text -NeedsReboot $true
+            $Item = ConvertTo-PlanItem -View '64' -SubKey $PolicySslPath -ValueName 'Functions' -Kind 'String' -Desired $Text
         }
         else {
-            Add-PlanItem -View '64' -SubKey $LocalSslPath -ValueName 'Functions' -Kind 'MultiString' -Desired ([string[]]$SuiteList) -NeedsReboot $true
+            $Item = ConvertTo-PlanItem -View '64' -SubKey $LocalSslPath -ValueName 'Functions' -Kind 'MultiString' -Desired ([string[]]$SuiteList.ToArray())
         }
-        $SuiteRequests.Add([pscustomobject]@{ Scope = $SuiteScope; Suites = [string[]]$SuiteList; Preset = $PresetName })
+        Add-PlanAction -Label "Cipher suite order ($CanonicalScope)" -Items @($Item) -NeedsReboot $true
+        $SuiteRequests.Add([pscustomobject]@{
+                Scope      = [string]$CanonicalScope
+                Suites     = [string[]]$SuiteList.ToArray()
+                Unknown    = [string[]]$UnknownSuites.ToArray()
+                Preset     = $PresetName
+                TextLength = $Text.Length
+            })
+    }
+
+    function Add-PolicyRemovalAction {
+        $Item = ConvertTo-PlanItem -View '64' -SubKey $PolicySslPath -ValueName 'Functions' -Kind 'Delete' -Desired $null
+        Add-PlanAction -Label 'Cipher suite order (Policy) -> removed' -Items @($Item) -NeedsReboot $true
+        $PolicyRemovalRequests.Add($Item)
     }
 
     function Add-DotNetAction {
         param([string[]]$Settings, [string]$DesiredState, [string[]]$Versions, [string[]]$Views)
 
         $Value = [long]1
+        $StateName = 'Enabled'
         if ($DesiredState -eq 'Disabled') {
             $Value = [long]0
+            $StateName = 'Disabled'
         }
         foreach ($ViewItem in $Views) {
             if (@('64', '32') -notcontains $ViewItem) {
@@ -409,12 +662,16 @@ begin {
                 if ($Version -notmatch '^v\d+\.\d+\.\d+$') {
                     throw "Invalid framework version '$Version'. Expected a name such as v4.0.30319."
                 }
+                $Items = New-Object System.Collections.Generic.List[object]
                 foreach ($Setting in $Settings) {
-                    if (@('SchUseStrongCrypto', 'SystemDefaultTlsVersions') -notcontains $Setting) {
-                        throw "Invalid .NET setting '$Setting'. Valid: SchUseStrongCrypto, SystemDefaultTlsVersions."
+                    $CanonicalSetting = @($Baseline.DotNetSettings | Where-Object { $_ -eq ([string]$Setting).Trim() }) | Select-Object -First 1
+                    if (-not $CanonicalSetting) {
+                        throw "Invalid .NET setting '$Setting'. Valid: $($Baseline.DotNetSettings -join ', ')."
                     }
-                    Add-PlanItem -View $ViewItem -SubKey "SOFTWARE\Microsoft\.NETFramework\$Version" -ValueName $Setting -Kind 'DWord' -Desired $Value -NeedsReboot $false
+                    $Items.Add((ConvertTo-PlanItem -View $ViewItem -SubKey "SOFTWARE\Microsoft\.NETFramework\$Version" -ValueName $CanonicalSetting -Kind 'DWord' -Desired $Value -RequireKey $true))
+                    $DotNetRequests.Add([pscustomobject]@{ Setting = [string]$CanonicalSetting; Version = $Version; View = $ViewItem; State = $StateName })
                 }
+                Add-PlanAction -Label ".NET Framework $Version strong crypto ($ViewItem-bit) -> $StateName" -Items $Items.ToArray() -NeedsReboot $false
             }
         }
     }
@@ -450,9 +707,9 @@ begin {
             throw "Unsupported action field(s): $($UnknownFields -join ', '). Use State = 'Enabled' or 'Disabled' instead of Value or DisabledByDefault."
         }
 
-        $ActionType = [string](Get-ActionField $Action 'Type')
-        $ActionName = [string](Get-ActionField $Action 'Name')
-        $ActionState = [string](Get-ActionField $Action 'State')
+        $ActionType = ([string](Get-ActionField $Action 'Type')).Trim()
+        $ActionName = ([string](Get-ActionField $Action 'Name')).Trim()
+        $ActionState = ([string](Get-ActionField $Action 'State')).Trim()
         if ($ActionType -ne 'CipherOrder' -and @('Enabled', 'Disabled') -notcontains $ActionState) {
             throw "Action '$ActionType' '$ActionName' needs State = 'Enabled' or 'Disabled'."
         }
@@ -479,7 +736,7 @@ begin {
                 if (-not $ActionScope) {
                     $ActionScope = 'Local'
                 }
-                $ActionPreset = [string](Get-ActionField $Action 'Preset')
+                $ActionPreset = ([string](Get-ActionField $Action 'Preset')).Trim()
                 if ($ActionPreset) {
                     if ($null -ne (Get-ActionField $Action 'Suites')) {
                         throw 'A CipherOrder action takes either Suites or Preset, not both.'
@@ -487,17 +744,21 @@ begin {
                     if ($ActionPreset -ne 'ForwardSecrecy') {
                         throw "Unknown cipher suite preset '$ActionPreset'. Valid: ForwardSecrecy."
                     }
-                    $PresetSuites = Get-ForwardSecrecySuiteList -AllowCbc ([bool](Get-ActionField $Action 'IncludeCbc'))
-                    Add-SuiteOrderAction -Suites $PresetSuites -SuiteScope $ActionScope -PresetName $ActionPreset
+                    $AllowCbc = ConvertTo-StrictBoolean -Value (Get-ActionField $Action 'IncludeCbc') -FieldName 'IncludeCbc'
+                    $PresetSuites = Get-ForwardSecrecySuiteList -AllowCbc $AllowCbc
+                    Add-SuiteOrderAction -Suites $PresetSuites -SuiteScope $ActionScope -PresetName 'ForwardSecrecy'
                 }
                 else {
+                    if ($null -ne (Get-ActionField $Action 'IncludeCbc')) {
+                        throw 'IncludeCbc is only valid together with Preset.'
+                    }
                     Add-SuiteOrderAction -Suites ([string[]]@(Get-ActionField $Action 'Suites')) -SuiteScope $ActionScope
                 }
             }
             'DotNet' {
                 $Versions = [string[]]@(Get-ActionField $Action 'Frameworks')
                 if ($null -eq (Get-ActionField $Action 'Frameworks')) {
-                    $Versions = @('v4.0.30319')
+                    $Versions = [string[]]@($Baseline.DotNetFrameworkVersions)
                 }
                 $Views = [string[]]@(Get-ActionField $Action 'Bitness')
                 if ($null -eq (Get-ActionField $Action 'Bitness')) {
@@ -523,13 +784,24 @@ begin {
         $Value
     }
 
+    function Get-ProjectedValue {
+        # The value a registry entry will have after the plan: the planned value, else the current one.
+        param([hashtable]$Projected, [string]$View, [string]$SubKey, [string]$ValueName)
+
+        $Id = "$View|$SubKey|$ValueName".ToUpperInvariant()
+        if (-not $Projected.ContainsKey($Id)) {
+            $Projected[$Id] = (Read-TlsRegistryValue -View $View -SubKey $SubKey -ValueName $ValueName).Value
+        }
+        $Projected[$Id]
+    }
+
     function Test-ProtocolUsable {
         # Projected state of one protocol side after the plan is applied.
         param([string]$ProtocolName, [string]$SideName, [hashtable]$Projected)
 
         $SubKey = "$SchannelRoot\Protocols\$ProtocolName\$SideName"
-        $Enabled = $Projected["64|$SubKey|Enabled".ToUpperInvariant()]
-        $DisabledByDefault = $Projected["64|$SubKey|DisabledByDefault".ToUpperInvariant()]
+        $Enabled = Get-ProjectedValue -Projected $Projected -View '64' -SubKey $SubKey -ValueName 'Enabled'
+        $DisabledByDefault = Get-ProjectedValue -Projected $Projected -View '64' -SubKey $SubKey -ValueName 'DisabledByDefault'
         if ($Enabled -is [long] -and $Enabled -eq 0) {
             return $false
         }
@@ -543,7 +815,19 @@ begin {
         if ($ProtocolName -eq 'TLS 1.2') {
             return $true
         }
-        (Get-OsBuildNumber) -ge $Tls13MinimumBuild
+        (Get-OsBuildNumber) -ge $Baseline.Tls13MinimumBuild
+    }
+
+    function Get-DisabledSuiteKey {
+        # The SCHANNEL cipher, hash and key exchange keys of a suite that will be disabled after the plan.
+        param($SuiteInfo, [hashtable]$Projected)
+
+        foreach ($KeyPath in $SuiteInfo.SchannelKeys) {
+            $Enabled = Get-ProjectedValue -Projected $Projected -View '64' -SubKey "$SchannelRoot\$KeyPath" -ValueName 'Enabled'
+            if ($Enabled -is [long] -and $Enabled -eq 0) {
+                $KeyPath
+            }
+        }
     }
 }
 
@@ -583,6 +867,11 @@ process {
             $PresetSuites = Get-ForwardSecrecySuiteList -AllowCbc $IncludeCbc.IsPresent
             Add-SuiteOrderAction -Suites $PresetSuites -SuiteScope $Scope -PresetName $CipherSuitePreset
         }
+        'RemovePolicyOrder' {
+            if ($RemovePolicyCipherSuiteOrder) {
+                Add-PolicyRemovalAction
+            }
+        }
         'DotNet' {
             Add-DotNetAction -Settings $DotNetSetting -DesiredState $DotNetStrongCrypto -Versions $FrameworkVersion -Views $Bitness
         }
@@ -590,45 +879,38 @@ process {
 }
 
 end {
-    if ($Plan.Count -eq 0) {
+    if ($PlanActions.Count -eq 0) {
         return
     }
 
     # Merge duplicate targets; conflicting requests for the same value are an error.
-    $UniquePlan = New-Object System.Collections.Generic.List[object]
+    $UniqueActions = New-Object System.Collections.Generic.List[object]
     $SeenItems = @{}
-    foreach ($Item in $Plan) {
-        if ($SeenItems.ContainsKey($Item.Id)) {
-            if ((Format-RegistryValue $SeenItems[$Item.Id].Desired) -cne (Format-RegistryValue $Item.Desired)) {
-                throw "Conflicting values requested for $($Item.Target)."
+    foreach ($PlanAction in $PlanActions) {
+        $KeptItems = New-Object System.Collections.Generic.List[object]
+        foreach ($Item in $PlanAction.Items) {
+            if ($SeenItems.ContainsKey($Item.Id)) {
+                $Earlier = $SeenItems[$Item.Id]
+                if ($Earlier.Kind -ne $Item.Kind -or ([string](Format-RegistryValue $Earlier.Desired)) -cne ([string](Format-RegistryValue $Item.Desired))) {
+                    throw "Conflicting values requested for $($Item.Target). Nothing was changed."
+                }
+                continue
             }
-            continue
+            $SeenItems[$Item.Id] = $Item
+            $KeptItems.Add($Item)
         }
-        $SeenItems[$Item.Id] = $Item
-        $UniquePlan.Add($Item)
+        if ($KeptItems.Count -gt 0) {
+            $UniqueActions.Add([pscustomobject]@{ Label = $PlanAction.Label; Items = $KeptItems.ToArray(); NeedsReboot = $PlanAction.NeedsReboot })
+        }
     }
 
     # Read current values and build the projected state.
     $Projected = @{}
-    foreach ($Item in $UniquePlan) {
-        $Current = Read-TlsRegistryValue -View $Item.View -SubKey $Item.SubKey -ValueName $Item.ValueName
-        $Item | Add-Member -NotePropertyName Current -NotePropertyValue $Current
-        $Projected[$Item.Id] = $Item.Desired
-    }
-    foreach ($SideName in @('Client', 'Server')) {
-        foreach ($ProtocolName in @('TLS 1.2', 'TLS 1.3')) {
-            foreach ($ValueName in @('Enabled', 'DisabledByDefault')) {
-                $SubKey = "$SchannelRoot\Protocols\$ProtocolName\$SideName"
-                $Id = "64|$SubKey|$ValueName".ToUpperInvariant()
-                if (-not $Projected.ContainsKey($Id)) {
-                    $Projected[$Id] = (Read-TlsRegistryValue -View '64' -SubKey $SubKey -ValueName $ValueName).Value
-                }
-            }
+    foreach ($PlanAction in $UniqueActions) {
+        foreach ($Item in $PlanAction.Items) {
+            $Item.Current = Read-TlsRegistryValue -View $Item.View -SubKey $Item.SubKey -ValueName $Item.ValueName
+            $Projected[$Item.Id] = $Item.Desired
         }
-    }
-    $EcdhId = "64|$EcdhSubKey|Enabled".ToUpperInvariant()
-    if (-not $Projected.ContainsKey($EcdhId)) {
-        $Projected[$EcdhId] = (Read-TlsRegistryValue -View '64' -SubKey $EcdhSubKey -ValueName 'Enabled').Value
     }
     $OsBuild = Get-OsBuildNumber
 
@@ -638,29 +920,24 @@ end {
         if ($Request.Protocol -eq 'TLS 1.2' -and $Request.State -eq 'Disabled') {
             $Violations.Add("Disabling TLS 1.2 on the $($Request.Side) side.")
         }
-        if ($Request.Protocol -eq 'TLS 1.3' -and $Request.State -eq 'Enabled' -and $OsBuild -lt $Tls13MinimumBuild) {
-            $Violations.Add("Enabling TLS 1.3 on the $($Request.Side) side of Windows build $OsBuild; TLS 1.3 needs Windows Server 2022 / Windows 11 (build $Tls13MinimumBuild) or later.")
+        if ($Request.Protocol -eq 'TLS 1.3' -and $Request.State -eq 'Enabled' -and $OsBuild -lt $Baseline.Tls13MinimumBuild) {
+            $Violations.Add("Enabling TLS 1.3 on the $($Request.Side) side of Windows build $OsBuild; TLS 1.3 needs Windows Server 2022 / Windows 11 (build $($Baseline.Tls13MinimumBuild)) or later.")
         }
-        if ($Request.State -eq 'Enabled' -and $InsecureProtocols -contains $Request.Protocol) {
+        if ($Request.State -eq 'Enabled' -and $Baseline.InsecureProtocols -contains $Request.Protocol) {
             $Violations.Add("Enabling the insecure protocol $($Request.Protocol) on the $($Request.Side) side.")
         }
     }
     foreach ($Request in $AlgorithmRequests) {
-        if ($Request.State -eq 'Enabled' -and $Request.Group -eq 'Ciphers' -and $Request.Name -match $InsecureCipherPattern) {
+        if ($Request.State -eq 'Enabled' -and $Request.Group -eq 'Ciphers' -and $Request.Name -match $Baseline.InsecureCipherPattern) {
             $Violations.Add("Enabling the insecure cipher '$($Request.Name)'.")
         }
-        if ($Request.State -eq 'Disabled' -and $Request.Group -eq 'KeyExchangeAlgorithms' -and $Request.Name -eq 'ECDH') {
-            $Violations.Add('Disabling the ECDH key exchange removes forward secrecy and TLS 1.3.')
+        if ($Request.State -eq 'Disabled' -and $ProtectedAlgorithms[$Request.Group] -contains $Request.Name) {
+            $Violations.Add("Disabling the $($AlgorithmLabels[$Request.Group]) '$($Request.Name)': TLS 1.2 and TLS 1.3 suites depend on it.")
         }
     }
-    foreach ($Request in $SuiteRequests) {
-        $Insecure = @($Request.Suites | Where-Object { $_ -match $InsecureSuitePattern })
-        if ($Insecure.Count -gt 0) {
-            $Violations.Add("The $($Request.Scope) cipher suite order contains insecure suites: $($Insecure -join ', ').")
-        }
-        if ($Request.Preset -and $Projected[$EcdhId] -is [long] -and $Projected[$EcdhId] -eq 0) {
-            $Violations.Add("The ECDH key exchange is disabled, so no suite in the $($Request.Preset) preset could be used. Enable it first: -KeyExchange ECDH -State Enabled.")
-        }
+    $DisabledDotNet = @($DotNetRequests | Where-Object { $_.State -eq 'Disabled' } | ForEach-Object { $_.Setting } | Sort-Object -Unique)
+    if ($DisabledDotNet.Count -gt 0) {
+        $Violations.Add("Setting the .NET Framework value(s) $($DisabledDotNet -join ', ') to Disabled lets applications fall back to SSL 3.0 and TLS 1.0.")
     }
     foreach ($SideName in @($ProtocolRequests | ForEach-Object { $_.Side } | Sort-Object -Unique)) {
         $Usable = (Test-ProtocolUsable -ProtocolName 'TLS 1.2' -SideName $SideName -Projected $Projected) -or
@@ -669,62 +946,186 @@ end {
             $Violations.Add("No TLS 1.2 or TLS 1.3 protocol would remain enabled on the $SideName side.")
         }
     }
-    if ($SuiteRequests.Count -gt 0) {
-        if (Get-Command -Name Get-TlsCipherSuite -ErrorAction SilentlyContinue) {
-            $KnownSuites = @{}
-            foreach ($Suite in (Get-TlsCipherSuite)) {
-                $KnownSuites[[string]$Suite.Name] = @($Suite.Protocols | ForEach-Object { [int]$_ })
-            }
-            foreach ($Request in $SuiteRequests) {
-                $Unknown = @($Request.Suites | Where-Object { -not $KnownSuites.ContainsKey($_) })
-                if ($Unknown.Count -gt 0) {
-                    $Violations.Add("Cipher suites not enabled or not known on this machine ($($Request.Scope)): $($Unknown -join ', ').")
-                }
-                # 0x0303 = TLS 1.2, 0x0304 = TLS 1.3.
-                $Modern = @($Request.Suites | Where-Object {
-                        $KnownSuites.ContainsKey($_) -and
-                        (@($KnownSuites[$_] | Where-Object { $_ -eq 0x0303 -or $_ -eq 0x0304 }).Count -gt 0)
-                    })
-                if ($Modern.Count -eq 0) {
-                    $Violations.Add("The $($Request.Scope) cipher suite order contains no known TLS 1.2 or TLS 1.3 suite.")
-                }
-            }
+    $EcdhEnabled = Get-ProjectedValue -Projected $Projected -View '64' -SubKey "$SchannelRoot\KeyExchangeAlgorithms\ECDH" -ValueName 'Enabled'
+    foreach ($Request in $SuiteRequests) {
+        if ($Request.Unknown.Count -gt 0) {
+            $Violations.Add("Cipher suites this Windows version doesn't know ($($Request.Scope)): $($Request.Unknown -join ', ').")
         }
-        else {
-            $Violations.Add('Get-TlsCipherSuite is not available, so the cipher suite names cannot be verified.')
+        $SuiteInfos = @($Request.Suites | ForEach-Object { Get-SuiteInfo -SuiteName $_ })
+        $Insecure = @($SuiteInfos | Where-Object { $_.IsInsecure } | ForEach-Object { $_.Name })
+        if ($Insecure.Count -gt 0) {
+            $Violations.Add("The $($Request.Scope) cipher suite order contains insecure suites: $($Insecure -join ', ').")
+        }
+        if ($Request.Scope -eq 'Policy' -and $Request.TextLength -gt $Baseline.PolicySuiteListMaxLength) {
+            $Violations.Add("The Policy cipher suite order is $($Request.TextLength) characters; Windows reads at most $($Baseline.PolicySuiteListMaxLength) and would cut the list off. Use fewer suites.")
+        }
+        $Tls12Suites = @($SuiteInfos | Where-Object { $_.IsTls12 -and -not $_.IsInsecure -and @('RSA', 'ECDSA') -contains $_.Authentication })
+        if ($Tls12Suites.Count -eq 0) {
+            $Violations.Add("The $($Request.Scope) cipher suite order has no certificate-authenticated TLS 1.2 suite, so TLS 1.2 clients and servers (RDP, WinRM, .NET Framework applications) could not connect.")
+        }
+        elseif (@($Tls12Suites | Where-Object { $_.Authentication -eq 'RSA' }).Count -eq 0) {
+            Write-Warning "The $($Request.Scope) cipher suite order has no RSA-authenticated TLS 1.2 suite. After the restart, TLS 1.2 connections to or from anything with an RSA certificate will fail: RDP, WinRM over HTTPS, IIS sites with RSA certificates, and outbound calls to most servers. Continue only if every certificate involved is ECDSA."
+        }
+        if ($Request.Preset -and $EcdhEnabled -is [long] -and $EcdhEnabled -eq 0) {
+            $Violations.Add("The ECDH key exchange is disabled, so no suite in the $($Request.Preset) preset could be used. Enable it first: -KeyExchange ECDH -State Enabled.")
         }
     }
+
+    # After the plan, at least one TLS 1.2 suite in the effective order must still be usable.
+    if ($AlgorithmRequests.Count + $SuiteRequests.Count + $PolicyRemovalRequests.Count -gt 0) {
+        $PolicyOrder = @(ConvertTo-SuiteList (Get-ProjectedValue -Projected $Projected -View '64' -SubKey $PolicySslPath -ValueName 'Functions'))
+        $LocalOrder = @(ConvertTo-SuiteList (Get-ProjectedValue -Projected $Projected -View '64' -SubKey $LocalSslPath -ValueName 'Functions'))
+        $EffectiveOrder = $PolicyOrder
+        $EffectiveSource = 'Policy'
+        if ($PolicyOrder.Count -eq 0) {
+            $EffectiveOrder = $LocalOrder
+            $EffectiveSource = 'Local'
+        }
+        if ($EffectiveOrder.Count -eq 0 -and (Get-Command -Name Get-TlsCipherSuite -ErrorAction SilentlyContinue)) {
+            $EffectiveOrder = @(foreach ($EnabledSuite in (Get-TlsCipherSuite)) { [string]$EnabledSuite.Name })
+            $EffectiveSource = 'enabled'
+        }
+        if ($PolicyOrder.Count -gt 0 -and @($SuiteRequests | Where-Object { $_.Scope -eq 'Local' }).Count -gt 0) {
+            Write-Warning 'A Policy cipher suite order is set and overrides the Local order, so the Local order written now has no effect until the policy is removed (-RemovePolicyCipherSuiteOrder, or the Group Policy setting).'
+        }
+        if ($EffectiveOrder.Count -gt 0) {
+            $UsableSuites = New-Object System.Collections.Generic.List[object]
+            $BlockedText = New-Object System.Collections.Generic.List[string]
+            foreach ($SuiteName in $EffectiveOrder) {
+                $SuiteInfo = Get-SuiteInfo -SuiteName $SuiteName
+                if (-not $SuiteInfo.IsTls12 -or $SuiteInfo.IsInsecure -or @('RSA', 'ECDSA') -notcontains $SuiteInfo.Authentication) {
+                    continue
+                }
+                $DisabledKeys = @(Get-DisabledSuiteKey -SuiteInfo $SuiteInfo -Projected $Projected)
+                if ($DisabledKeys.Count -eq 0) {
+                    $UsableSuites.Add($SuiteInfo)
+                }
+                else {
+                    $BlockedText.Add("$SuiteName (disabled: $($DisabledKeys -join ', '))")
+                }
+            }
+            if ($UsableSuites.Count -eq 0) {
+                $Reason = 'it contains no secure, certificate-authenticated TLS 1.2 suite'
+                if ($BlockedText.Count -gt 0) {
+                    $Reason = ($BlockedText | Select-Object -First 4) -join '; '
+                }
+                $Violations.Add("No TLS 1.2 cipher suite in the effective ($EffectiveSource) order would be usable: $Reason. RDP, WinRM and HTTPS would stop working after the restart.")
+            }
+            elseif ($SuiteRequests.Count -eq 0 -and @($UsableSuites | Where-Object { $_.Authentication -eq 'RSA' }).Count -eq 0) {
+                Write-Warning "After this change no RSA-authenticated TLS 1.2 suite in the effective ($EffectiveSource) order would be usable. TLS 1.2 connections that involve an RSA certificate (RDP, WinRM over HTTPS, most web servers) will fail after the restart."
+            }
+        }
+    }
+
     if ($Violations.Count -gt 0) {
         throw ("Refusing to change TLS settings; nothing was changed:`n - " + ($Violations -join "`n - "))
     }
 
-    # Apply.
-    foreach ($Item in $UniquePlan) {
-        $PreviousText = Format-RegistryValue $Item.Current.Value
-        $NewText = Format-RegistryValue $Item.Desired
-        $IsSame = $Item.Current.Exists -and $Item.Current.Kind -eq $Item.Kind -and ([string]$PreviousText -ceq [string]$NewText)
-
-        $Status = 'NoChange'
-        if (-not $IsSame) {
-            $Status = 'Skipped'
+    # Apply: one confirmation and one write per action, so related values are never half-written.
+    foreach ($PlanAction in $UniqueActions) {
+        $Rows = New-Object System.Collections.Generic.List[object]
+        $Pending = New-Object System.Collections.Generic.List[object]
+        foreach ($Item in $PlanAction.Items) {
+            $PreviousText = Format-RegistryValue $Item.Current.Value
+            $NewText = Format-RegistryValue $Item.Desired
             $PreviousLabel = '<not set>'
             if ($Item.Current.Exists) {
-                $PreviousLabel = $PreviousText
+                $PreviousLabel = [string]$PreviousText
+                if ($Item.ValueName -eq 'Functions') {
+                    # The old order is long; it is in PreviousValue of the output.
+                    $PreviousLabel = "$(@(ConvertTo-SuiteList $Item.Current.Value).Count) suites, see PreviousValue"
+                }
             }
-            if ($PSCmdlet.ShouldProcess($Item.Target, "Set to $NewText (currently $PreviousLabel)")) {
-                Write-TlsRegistryValue -View $Item.View -SubKey $Item.SubKey -ValueName $Item.ValueName -Kind $Item.Kind -Value $Item.Desired
-                $Status = 'Changed'
+            $NewLabel = '<not set>'
+            if ($Item.Kind -ne 'Delete') {
+                $NewLabel = [string]$NewText
+            }
+            $Row = [pscustomobject]@{
+                Item          = $Item
+                PreviousText  = $PreviousText
+                NewText       = $NewText
+                PreviousLabel = $PreviousLabel
+                NewLabel      = $NewLabel
+                Status        = 'NoChange'
+                Message       = 'Already set; nothing to do.'
+            }
+            if ($Item.RequireKey -and -not $Item.Current.KeyExists) {
+                $Row.Status = 'Skipped'
+                $Row.Message = "Skipped: this .NET Framework version is not installed ($($Item.View)-bit key not found)."
+            }
+            elseif ($Item.Kind -eq 'Delete') {
+                $Row.Message = 'Not set; nothing to do.'
+                if ($Item.Current.Exists) {
+                    $Pending.Add($Row)
+                }
+            }
+            elseif (-not ($Item.Current.Exists -and $Item.Current.Kind -eq $Item.Kind -and ([string]$PreviousText -ceq [string]$NewText))) {
+                $Pending.Add($Row)
+            }
+            $Rows.Add($Row)
+        }
+
+        if ($Pending.Count -gt 0) {
+            $Description = 'Set ' + (@($Pending | ForEach-Object { "$($_.Item.ValueName) to $($_.NewLabel) (currently $($_.PreviousLabel))" }) -join '; ')
+            if ($PSCmdlet.ShouldProcess($PlanAction.Label, $Description)) {
+                if (-not $AdministratorChecked) {
+                    Assert-Administrator
+                    $AdministratorChecked = $true
+                }
+                $Written = New-Object System.Collections.Generic.List[object]
+                try {
+                    foreach ($Row in $Pending) {
+                        Write-TlsRegistryValue -View $Row.Item.View -SubKey $Row.Item.SubKey -ValueName $Row.Item.ValueName -Kind $Row.Item.Kind -Value $Row.Item.Desired
+                        $Written.Add($Row)
+                    }
+                }
+                catch {
+                    $WriteError = $_
+                    foreach ($Row in $Written) {
+                        try {
+                            Restore-TlsRegistryValue -Item $Row.Item
+                        }
+                        catch {
+                            Write-Warning "Could not restore $($Row.Item.Target) to $($Row.PreviousLabel): $($_.Exception.Message)"
+                        }
+                    }
+                    throw "Could not write '$($PlanAction.Label)': $($WriteError.Exception.Message) The values of this action were put back; actions reported before it stay applied."
+                }
+                $AfterText = 'Restart the affected applications (for example IIS) for this to take effect.'
+                if ($PlanAction.NeedsReboot) {
+                    $AfterText = 'Restart Windows for this to take effect.'
+                }
+                foreach ($Row in $Pending) {
+                    $Row.Status = 'Changed'
+                    $Row.Message = "Set to $($Row.NewLabel) (was $($Row.PreviousLabel)). $AfterText"
+                    Write-VerboseLog "$($Row.Item.Target): $($Row.PreviousLabel) -> $($Row.NewLabel)"
+                }
+            }
+            else {
+                foreach ($Row in $Pending) {
+                    $Row.Status = 'Skipped'
+                    $Row.Message = 'Skipped: not confirmed.'
+                    if ($WhatIfPreference) {
+                        $Row.Message = "WhatIf: would set $($Row.Item.ValueName) to $($Row.NewLabel) (currently $($Row.PreviousLabel))."
+                    }
+                }
             }
         }
 
-        [pscustomobject]@{
-            Target         = $Item.Target
-            RegistryView   = $Item.View
-            PreviousValue  = $PreviousText
-            NewValue       = $NewText
-            Changed        = ($Status -eq 'Changed')
-            RebootRequired = ($Status -eq 'Changed' -and $Item.NeedsReboot)
-            Status         = $Status
+        foreach ($Row in $Rows) {
+            [pscustomobject]@{
+                Date           = "$(Get-Date)"
+                ComputerName   = $env:COMPUTERNAME
+                Action         = $PlanAction.Label
+                Target         = $Row.Item.Target
+                RegistryView   = $Row.Item.View
+                PreviousValue  = $Row.PreviousText
+                NewValue       = $Row.NewText
+                Changed        = ($Row.Status -eq 'Changed')
+                RebootRequired = ($Row.Status -eq 'Changed' -and $PlanAction.NeedsReboot)
+                Status         = $Row.Status
+                Message        = $Row.Message
+            }
         }
     }
 }

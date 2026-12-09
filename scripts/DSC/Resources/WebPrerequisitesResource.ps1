@@ -13,23 +13,30 @@ dsc trace lines. Exit code 0 means success, 1 means failure.
 It is a wrapper: the work is done by Install-WebServerPrerequisite.ps1, which it looks for
 in scriptPath, then next to this script, then in ..\..\IIS (this repository's layout).
 
-Input properties: packages (default all five), dotNetChannel (default Latest),
-oleDbDriverUrl, restartIis (default true) and scriptPath. restartIis and scriptPath only
-affect set; the state echoes every given setting back.
+Input properties: packages (default all five), dotNetChannel (one channel or a list of
+channels such as ["10.0", "11.0"]; default LatestLts),
+oleDbDriverUrl, sourcePath (a folder of installers, for servers without internet access),
+proxy, logPath, restartIis (default true) and scriptPath. restartIis, logPath and
+scriptPath only affect set; the state echoes every given setting back.
 
   - get   reports each package's installed and latest version (results).
   - test  adds _inDesiredState: true when every package is at the latest version.
   - set   installs or updates what is missing or older. It adds _restartRequired with
           system when an installer asks for a restart, and with service W3SVC when the
-          Hosting Bundle changed and restartIis is false. With -WhatIf (dsc --what-if) it
-          reports the planned state and installs nothing.
+          Hosting Bundle changed and IIS was not restarted (restartIis is false, or the
+          restart failed). With -WhatIf (dsc --what-if) it reports the planned state and
+          installs nothing.
 
 Things that may surprise you:
-  - Every operation downloads the installers to a temporary folder to read their
-    versions (the script's -WhatIf), so get and test take about a minute. A dsc set runs
-    get first, so it downloads twice.
-  - "Latest" is looked up at run time, so test turns false when Microsoft ships a newer
-    version.
+  - Every operation downloads the installers (or copies them from sourcePath) to a
+    temporary folder to read their versions (the script's -WhatIf), so get and test take
+    about a minute. A dsc set runs get first, so it downloads twice.
+  - The latest version is looked up at run time, so test turns false when Microsoft ships
+    a newer version. With dotNetChannel Latest, that includes a new major version.
+  - On a server without IIS, get and test report URL Rewrite and the Hosting Bundle as
+    not up to date with a warning; set fails until IIS is installed.
+  - A proxy credential can't be given here; the proxy gets the Windows credentials of
+    the account that runs dsc.
   - The work runs in a separate runspace with no console, so that "What if" messages
     can't reach standard output and break the JSON.
 .PARAMETER Operation
@@ -74,8 +81,17 @@ $Worker = {
     }
 
     $Packages = [string[]]@(Get-InputValue $Desired 'packages' $AllPackages)
-    $DotNetChannel = [string](Get-InputValue $Desired 'dotNetChannel' 'Latest')
+    # A single channel ("10.0") or a list (["10.0", "11.0"]); echoed back in the form it was given.
+    # Read directly: Get-InputValue would unroll a one-item list into a string.
+    $DotNetChannelInput = 'LatestLts'
+    if ($null -ne $Desired -and $Desired.PSObject.Properties['dotNetChannel'] -and $null -ne $Desired.dotNetChannel) {
+        $DotNetChannelInput = $Desired.dotNetChannel
+    }
+    $DotNetChannel = [string[]]@($DotNetChannelInput)
     $OleDbDriverUrl = [string](Get-InputValue $Desired 'oleDbDriverUrl' '')
+    $SourcePath = [string](Get-InputValue $Desired 'sourcePath' '')
+    $ProxyUrl = [string](Get-InputValue $Desired 'proxy' '')
+    $LogPath = [string](Get-InputValue $Desired 'logPath' '')
     $RestartIis = [bool](Get-InputValue $Desired 'restartIis' $true)
     $ScriptPath = [string](Get-InputValue $Desired 'scriptPath' '')
 
@@ -90,6 +106,9 @@ $Worker = {
 
     $Arguments = @{ Name = $Packages; DotNetChannel = $DotNetChannel }
     if ($OleDbDriverUrl) { $Arguments.OleDbDriverUrl = $OleDbDriverUrl }
+    if ($SourcePath) { $Arguments.SourcePath = $SourcePath }
+    if ($ProxyUrl) { $Arguments.Proxy = $ProxyUrl }
+    if ($LogPath) { $Arguments.LogPath = $LogPath }
     $ReadOnly = $Operation -ne 'set' -or -not $PSCmdlet.ShouldProcess("$($Packages -join ', ')", 'Install or update web server prerequisites')
     if ($ReadOnly) {
         $Arguments.WhatIf = $true
@@ -104,21 +123,23 @@ $Worker = {
     $Planned = $Operation -eq 'set' -and $ReadOnly
     $State = [ordered]@{
         packages      = $Packages
-        dotNetChannel = $DotNetChannel
+        dotNetChannel = $DotNetChannelInput
         results       = @($Results | ForEach-Object {
                 $Version = if ($Planned) { $_.LatestVersion } else { $_.Version }
                 [ordered]@{
                     name             = $_.Name
+                    channel          = "$($_.Channel)"
                     installedVersion = "$Version"
                     latestVersion    = "$($_.LatestVersion)"
                     upToDate         = [bool]($Planned -or $_.UpToDate)
                     changed          = [bool]$_.Changed
                     rebootRequired   = [bool]$_.RebootRequired
+                    message          = "$($_.Message)"
                 }
             })
     }
     # Echo the other settings that were given, so dsc doesn't list them as differences.
-    foreach ($Property in 'oleDbDriverUrl', 'restartIis', 'scriptPath') {
+    foreach ($Property in 'oleDbDriverUrl', 'sourcePath', 'proxy', 'logPath', 'restartIis', 'scriptPath') {
         if ($null -ne $Desired -and $Desired.PSObject.Properties[$Property]) { $State[$Property] = $Desired.$Property }
     }
 
@@ -130,7 +151,8 @@ $Worker = {
         if (@($Results | Where-Object { $_.RebootRequired }).Count -gt 0) {
             $Restarts += @{ system = [System.Environment]::MachineName }
         }
-        if (-not $RestartIis -and @($Results | Where-Object { $_.Name -eq 'DotNetHostingBundle' -and $_.Changed }).Count -gt 0) {
+        # The Hosting Bundle changed and IIS was not restarted (restartIis is false, or the restart failed).
+        if (@($Results | Where-Object { $_.IisRestartRequired }).Count -gt 0) {
             $Restarts += @{ service = 'W3SVC' }
         }
         if ($Restarts.Count -gt 0) { $State['_restartRequired'] = $Restarts }
@@ -140,6 +162,15 @@ $Worker = {
 
 $Shell = $null
 try {
+    # dsc sends and reads UTF-8; the console code page of a server may be something else.
+    try {
+        $Utf8 = New-Object System.Text.UTF8Encoding($false)
+        [Console]::InputEncoding = $Utf8
+        [Console]::OutputEncoding = $Utf8
+    }
+    catch {
+        Write-DscTrace -Level debug -Message "Could not set the console encoding to UTF-8: $($_.Exception.Message)"
+    }
     $InputText = [Console]::In.ReadToEnd()
     $Desired = if ([string]::IsNullOrWhiteSpace($InputText)) { $null } else { $InputText | ConvertFrom-Json }
 

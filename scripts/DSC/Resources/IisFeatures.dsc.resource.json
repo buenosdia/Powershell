@@ -14,7 +14,8 @@
     "executable": "pwsh",
     "args": ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "./IisFeaturesResource.ps1", "-Operation", "test"],
     "input": "stdin",
-    "return": "state"
+    "return": "state",
+    "requireSecurityContext": "elevated"
   },
   "set": {
     "executable": "pwsh",
@@ -40,13 +41,13 @@
           "type": "array",
           "minItems": 1,
           "items": { "type": "string", "minLength": 1 },
-          "description": "DISM names of the features to install, e.g. IIS-WebServerRole, NetFx3."
+          "description": "DISM names of the features to install, e.g. IIS-WebServerRole, NetFx3. Case is ignored."
         },
         "sourcePaths": {
           "type": "array",
           "items": { "type": "string" },
           "writeOnly": true,
-          "description": "Local folders with feature payloads, e.g. a mounted Server ISO's sources\\sxs (needed for NetFx3 without Windows Update)."
+          "description": "Local folders with feature payloads, e.g. a mounted Server ISO's sources\\sxs (needed for NetFx3 without Windows Update). Set fails when one doesn't exist."
         },
         "limitAccess": {
           "type": "boolean",
@@ -64,7 +65,7 @@
           "type": "array",
           "items": { "type": "string" },
           "readOnly": true,
-          "description": "Requested features that are not installed."
+          "description": "Requested features that are not installed, as DISM spells them."
         },
         "unknown": {
           "type": "array",

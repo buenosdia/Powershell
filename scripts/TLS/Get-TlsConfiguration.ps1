@@ -4,26 +4,32 @@
 .SYNOPSIS
 Reports the SChannel, cipher suite and .NET Framework TLS settings of the local machine.
 .DESCRIPTION
-Read-only. Returns one object per setting with Category, Name, Side, Setting, Value,
-EffectiveState, ForwardSecrecy, RegistryView and RegistryPath. Categories are Protocol, Cipher, Hash,
-KeyExchange, CipherSuiteOrder, EffectiveCipherSuite, DotNet and System (pending reboot).
+Read-only. Returns one object per setting with Date, ComputerName, Category, Name, Side,
+Setting, Value, EffectiveState, ForwardSecrecy, Detail, RegistryView and RegistryPath.
+Categories are Protocol, Cipher, Hash, KeyExchange, CipherSuiteOrder, EffectiveCipherSuite,
+DotNet and System (pending reboot, Windows build). TlsBaseline.psd1 must be in the same folder.
 
 A Value of $null means the registry value is not set, so the operating system default
 applies (EffectiveState 'OSDefault' or 'NotConfigured'). Protocol rows show the combined
 state of Enabled and DisabledByDefault for that protocol side. Cipher, hash and key
-exchange rows are only returned for keys that exist under SCHANNEL. EffectiveCipherSuite
-rows (Value = position in the active order) need the Get-TlsCipherSuite cmdlet
-(Windows 10 / Server 2016 and later). ForwardSecrecy is $true for TLS 1.3 and ECDHE/DHE
-suites, $false for other suites (such as TLS_RSA_*), and $null on rows that aren't suites.
-The System category also reports the Windows build and whether it supports TLS 1.3
-(Server 2022 / Windows 11, build 20348, and later).
+exchange rows are only returned for keys that exist under SCHANNEL.
+
+CipherSuiteOrder: Windows itself keeps a list in the Local row, so 'Active' there doesn't
+mean an administrator set it; it means that list is the one in use. The Local row is
+'OverriddenByPolicy' when the Policy row is 'Configured'.
+
+EffectiveCipherSuite rows (Value = position in the active order) need the
+Get-TlsCipherSuite cmdlet (Windows 10 / Server 2016 and later). EffectiveState is 'Enabled',
+or 'Unusable' when the suite is listed but its protocol, cipher, hash or key exchange is
+disabled; Detail says which. ForwardSecrecy is $true for TLS 1.3 and ECDHE/DHE suites,
+$false for other suites (such as TLS_RSA_*), and $null on rows that aren't suites.
 Settings changed since the last restart may not be in effect yet.
 .PARAMETER Category
 Limits the output to these categories. Default: all.
 .PARAMETER Protocol
 Protocols to report. Default: all known SSL, TLS and DTLS versions.
 .PARAMETER FrameworkVersion
-Registry versions of the .NET Framework to report, for example v4.0.30319.
+Registry versions of the .NET Framework to report (default v4.0.30319 and v2.0.50727).
 .EXAMPLE
 .\Get-TlsConfiguration.ps1 | Format-Table Category, Name, Side, Setting, Value, EffectiveState
 .EXAMPLE
@@ -49,12 +55,24 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 
+function Write-VerboseLog {
+    # Verbose text with the date and computer name, so logs from several servers can be merged.
+    param([string]$Message)
+    Write-Verbose "$(Get-Date) [$env:COMPUTERNAME] $Message"
+}
+
+$BaselinePath = Join-Path $PSScriptRoot 'TlsBaseline.psd1'
+if (-not (Test-Path -LiteralPath $BaselinePath)) {
+    throw "TlsBaseline.psd1 was not found next to this script ($BaselinePath)."
+}
+$Baseline = Import-PowerShellDataFile -LiteralPath $BaselinePath
+
 # The .NET registry API is used instead of the registry provider because SChannel cipher key
 # names contain '/' (for example 'RC4 128/128') and the 64-bit and 32-bit views must be explicit.
 $SchannelRoot = 'SYSTEM\CurrentControlSet\Control\SecurityProviders\SCHANNEL'
 $PolicySslPath = 'SOFTWARE\Policies\Microsoft\Cryptography\Configuration\SSL\00010002'
 $LocalSslPath = 'SYSTEM\CurrentControlSet\Control\Cryptography\Configuration\Local\SSL\00010002'
-$ComputerName = [System.Environment]::MachineName
+$OsBuild = [System.Environment]::OSVersion.Version.Build
 
 function Open-HklmView {
     param([ValidateSet('64', '32')][string]$View)
@@ -131,18 +149,12 @@ function Get-RegistrySubKeyName {
     }
 }
 
-function Test-ForwardSecrecy {
-    # TLS 1.3 suites always use an ephemeral key exchange; TLS 1.2 suites only with ECDHE or DHE.
-    param([string]$SuiteName)
-
-    ($SuiteName -match '^TLS_(AES|CHACHA20)_') -or ($SuiteName -match '^TLS_(ECDHE|DHE)_')
-}
-
 function ConvertTo-SettingObject {
-    param($CategoryName, $SettingName, $SideName, $Setting, $Value, $EffectiveState, $View, $Path, $ForwardSecrecy = $null)
+    param($CategoryName, $SettingName, $SideName, $Setting, $Value, $EffectiveState, $View, $Path, $ForwardSecrecy = $null, [string]$Detail = '')
 
     [pscustomobject]@{
-        ComputerName   = $ComputerName
+        Date           = "$(Get-Date)"
+        ComputerName   = $env:COMPUTERNAME
         Category       = $CategoryName
         Name           = $SettingName
         Side           = $SideName
@@ -150,6 +162,7 @@ function ConvertTo-SettingObject {
         Value          = $Value
         EffectiveState = $EffectiveState
         ForwardSecrecy = $ForwardSecrecy
+        Detail         = $Detail
         RegistryView   = $View
         RegistryPath   = $Path
     }
@@ -170,26 +183,75 @@ function Get-EnabledState {
     'Invalid'
 }
 
+function Get-ProtocolSideState {
+    # Combined state of Enabled and DisabledByDefault for one protocol side.
+    param($BaseKey, [string]$ProtocolName, [string]$SideName)
+
+    $SubKey = "$SchannelRoot\Protocols\$ProtocolName\$SideName"
+    $Enabled = Read-RegistryValue -BaseKey $BaseKey -SubKey $SubKey -ValueName 'Enabled'
+    $DisabledByDefault = Read-RegistryValue -BaseKey $BaseKey -SubKey $SubKey -ValueName 'DisabledByDefault'
+
+    $State = Get-EnabledState -Value $Enabled.Value
+    if ($State -ne 'Disabled' -and $State -ne 'Invalid' -and $DisabledByDefault.Value -is [long] -and $DisabledByDefault.Value -ne 0) {
+        $State = 'DisabledByDefault'
+    }
+    elseif ($State -eq 'OSDefault' -and $DisabledByDefault.Value -is [long]) {
+        $State = 'EnabledByDefault'
+    }
+    [pscustomobject]@{
+        SubKey            = $SubKey
+        Enabled           = $Enabled.Value
+        DisabledByDefault = $DisabledByDefault.Value
+        State             = $State
+    }
+}
+
+function Get-SuiteBlocker {
+    # Reasons why a listed suite can't be negotiated: a disabled protocol, or a disabled SCHANNEL
+    # cipher, hash or key exchange key that the suite name maps to in the baseline.
+    param($BaseKey, [string]$SuiteName)
+
+    $IsTls13 = ($SuiteName -match '^TLS_(AES|CHACHA20)_') -and ($SuiteName -notmatch '_WITH_')
+    if ($IsTls13 -and $OsBuild -lt $Baseline.Tls13MinimumBuild) {
+        "Windows build $OsBuild doesn't support TLS 1.3"
+    }
+    $ProtocolName = 'TLS 1.2'
+    if ($IsTls13) {
+        $ProtocolName = 'TLS 1.3'
+    }
+    $OffSides = @(foreach ($SideName in @('Client', 'Server')) {
+            $SideState = (Get-ProtocolSideState -BaseKey $BaseKey -ProtocolName $ProtocolName -SideName $SideName).State
+            if ($SideState -eq 'Disabled' -or $SideState -eq 'DisabledByDefault') {
+                $SideName
+            }
+        })
+    if ($OffSides.Count -eq 2 -and ($IsTls13 -or $SuiteName -match '^TLS_.+_WITH_')) {
+        "$ProtocolName is disabled"
+    }
+    foreach ($GroupKey in @('KeyExchangeAlgorithms', 'Ciphers', 'Hashes')) {
+        foreach ($Entry in @($Baseline.SuiteKeyMap[$GroupKey])) {
+            if ($SuiteName -match $Entry.Pattern) {
+                if ($Entry.Key) {
+                    $Enabled = (Read-RegistryValue -BaseKey $BaseKey -SubKey "$SchannelRoot\$GroupKey\$($Entry.Key)" -ValueName 'Enabled').Value
+                    if ($Enabled -is [long] -and $Enabled -eq 0) {
+                        "SCHANNEL\$GroupKey\$($Entry.Key) is disabled"
+                    }
+                }
+                break
+            }
+        }
+    }
+}
+
 $Hklm64 = Open-HklmView -View '64'
 try {
     if ($Category -contains 'Protocol') {
         foreach ($ProtocolName in $Protocol) {
             foreach ($SideName in @('Client', 'Server')) {
-                $SubKey = "$SchannelRoot\Protocols\$ProtocolName\$SideName"
-                $Enabled = Read-RegistryValue -BaseKey $Hklm64 -SubKey $SubKey -ValueName 'Enabled'
-                $DisabledByDefault = Read-RegistryValue -BaseKey $Hklm64 -SubKey $SubKey -ValueName 'DisabledByDefault'
-
-                $State = Get-EnabledState -Value $Enabled.Value
-                if ($State -ne 'Disabled' -and $State -ne 'Invalid' -and $DisabledByDefault.Value -is [long] -and $DisabledByDefault.Value -ne 0) {
-                    $State = 'DisabledByDefault'
-                }
-                elseif ($State -eq 'OSDefault' -and $DisabledByDefault.Value -is [long]) {
-                    $State = 'EnabledByDefault'
-                }
-
-                $Path = Get-RegistryPathText -View '64' -SubKey $SubKey
-                ConvertTo-SettingObject 'Protocol' $ProtocolName $SideName 'Enabled' $Enabled.Value $State '64' $Path
-                ConvertTo-SettingObject 'Protocol' $ProtocolName $SideName 'DisabledByDefault' $DisabledByDefault.Value $State '64' $Path
+                $SideState = Get-ProtocolSideState -BaseKey $Hklm64 -ProtocolName $ProtocolName -SideName $SideName
+                $Path = Get-RegistryPathText -View '64' -SubKey $SideState.SubKey
+                ConvertTo-SettingObject 'Protocol' $ProtocolName $SideName 'Enabled' $SideState.Enabled $SideState.State '64' $Path
+                ConvertTo-SettingObject 'Protocol' $ProtocolName $SideName 'DisabledByDefault' $SideState.DisabledByDefault $SideState.State '64' $Path
             }
         }
     }
@@ -214,31 +276,38 @@ try {
 
     if ($Category -contains 'CipherSuiteOrder') {
         $PolicyConfigured = $false
-        foreach ($Scope in @('Policy', 'Local')) {
+        foreach ($OrderScope in @('Policy', 'Local')) {
             $SubKey = $LocalSslPath
-            if ($Scope -eq 'Policy') {
+            if ($OrderScope -eq 'Policy') {
                 $SubKey = $PolicySslPath
             }
             $Functions = (Read-RegistryValue -BaseKey $Hklm64 -SubKey $SubKey -ValueName 'Functions').Value
             $Suites = $null
             if ($Functions -is [string[]]) {
-                $Suites = [string[]]$Functions
+                $Suites = [string[]]@($Functions | Where-Object { $_ })
             }
             elseif ($Functions -is [string] -and $Functions) {
                 $Suites = [string[]]@($Functions -split '[,\s]+' | Where-Object { $_ })
             }
 
             $State = 'NotConfigured'
+            $Detail = ''
             if ($null -ne $Suites -and $Suites.Count -gt 0) {
-                $State = 'Configured'
-                if ($Scope -eq 'Policy') {
+                if ($OrderScope -eq 'Policy') {
+                    $State = 'Configured'
                     $PolicyConfigured = $true
+                    $Detail = 'Set by Group Policy or by Set-TlsConfiguration.ps1 -Scope Policy; overrides the Local order.'
                 }
                 elseif ($PolicyConfigured) {
                     $State = 'OverriddenByPolicy'
+                    $Detail = 'Not in use: the Policy order overrides it.'
+                }
+                else {
+                    $State = 'Active'
+                    $Detail = 'The order in use. Windows keeps this list itself, so it may be the Windows default.'
                 }
             }
-            ConvertTo-SettingObject 'CipherSuiteOrder' $Scope $null 'Functions' $Suites $State '64' (Get-RegistryPathText -View '64' -SubKey $SubKey)
+            ConvertTo-SettingObject 'CipherSuiteOrder' $OrderScope $null 'Functions' $Suites $State '64' (Get-RegistryPathText -View '64' -SubKey $SubKey) $null $Detail
         }
     }
 
@@ -248,7 +317,13 @@ try {
             # Get-TlsCipherSuite returns a single list object; foreach enumerates it.
             foreach ($Suite in (Get-TlsCipherSuite)) {
                 $Position++
-                ConvertTo-SettingObject 'EffectiveCipherSuite' $Suite.Name $null 'Order' $Position 'Enabled' $null $null (Test-ForwardSecrecy -SuiteName $Suite.Name)
+                $SuiteName = [string]$Suite.Name
+                $Blockers = @(Get-SuiteBlocker -BaseKey $Hklm64 -SuiteName $SuiteName)
+                $State = 'Enabled'
+                if ($Blockers.Count -gt 0) {
+                    $State = 'Unusable'
+                }
+                ConvertTo-SettingObject 'EffectiveCipherSuite' $SuiteName $null 'Order' $Position $State $null $null ($SuiteName -match $Baseline.ForwardSecrecyPattern) ($Blockers -join '; ')
             }
         }
         else {
@@ -274,11 +349,10 @@ try {
         if ($PendingReboot) {
             $RebootState = 'RebootPending'
         }
-        ConvertTo-SettingObject 'System' 'PendingReboot' $null 'PendingReboot' $PendingReboot $RebootState $null $null
+        ConvertTo-SettingObject 'System' 'PendingReboot' $null 'PendingReboot' $PendingReboot $RebootState $null $null $null 'From Windows servicing; a TLS change made since the last restart is not detected here.'
 
-        $OsBuild = [System.Environment]::OSVersion.Version.Build
         $Tls13State = 'Tls13NotSupported'
-        if ($OsBuild -ge 20348) {
+        if ($OsBuild -ge $Baseline.Tls13MinimumBuild) {
             $Tls13State = 'Tls13Supported'
         }
         ConvertTo-SettingObject 'System' 'OSBuild' $null 'Build' $OsBuild $Tls13State $null $null
@@ -296,7 +370,7 @@ if ($Category -contains 'DotNet') {
                 # In the 32-bit view this path resolves under WOW6432Node.
                 $SubKey = "SOFTWARE\Microsoft\.NETFramework\$Version"
                 $Path = Get-RegistryPathText -View $View -SubKey $SubKey
-                foreach ($ValueName in @('SchUseStrongCrypto', 'SystemDefaultTlsVersions')) {
+                foreach ($ValueName in @($Baseline.DotNetSettings)) {
                     $Read = Read-RegistryValue -BaseKey $BaseKey -SubKey $SubKey -ValueName $ValueName
                     $State = 'NotConfigured'
                     if (-not $Read.KeyExists) {
@@ -320,3 +394,4 @@ if ($Category -contains 'DotNet') {
         }
     }
 }
+Write-VerboseLog 'TLS configuration read.'

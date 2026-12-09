@@ -7,8 +7,11 @@ Reports the IIS configuration of the local machine: sites, bindings, application
 Reads IIS through Microsoft.Web.Administration (the WebAdministration module is not needed)
 and returns one object with Sites (each with Bindings and Applications) and AppPools.
 HTTPS bindings include details of the bound certificate from the LocalMachine store.
-Read-only. Run as administrator; IIS configuration cannot be read otherwise.
-Items that cannot be read are skipped with a warning.
+Read-only. Run as administrator; IIS configuration cannot be read otherwise. If IIS is not
+installed, the script throws. Items that cannot be read are skipped with a warning.
+
+-IncludeWebConfig and -IncludeApplicationHost put the files' text in the output, including any
+connection strings, machine keys and encrypted passwords in them. Treat that output as secret.
 .PARAMETER IncludeWebConfig
 Also return the text of each application's web.config (up to -MaxConfigBytes).
 .PARAMETER IncludeApplicationHost
@@ -46,6 +49,30 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 
+function Write-VerboseLog {
+    # Verbose text with the date and computer name, so logs from several servers can be merged.
+    param([string]$Message)
+    Write-Verbose "$(Get-Date) [$env:COMPUTERNAME] $Message"
+}
+
+function Assert-Administrator {
+    # Throws unless this session is elevated.
+    $Principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+    if (-not $Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw "Run this script as administrator (elevated) on $env:COMPUTERNAME."
+    }
+}
+
+function Import-IisAdministration {
+    # Loads Microsoft.Web.Administration from the IIS folder; throws when IIS is not installed.
+    if ('Microsoft.Web.Administration.ServerManager' -as [type]) { return }
+    $AssemblyPath = Join-Path $env:windir 'System32\inetsrv\Microsoft.Web.Administration.dll'
+    if (-not (Test-Path -LiteralPath $AssemblyPath)) {
+        throw "IIS is not installed on $env:COMPUTERNAME ($AssemblyPath not found)."
+    }
+    Add-Type -Path $AssemblyPath
+}
+
 function Get-SafeValue {
     # Returns the getter's value, or Default when it is null or throws (optional/unsupported properties).
     param([scriptblock]$Getter, $Default = $null)
@@ -55,7 +82,7 @@ function Get-SafeValue {
         return $Value
     }
     catch {
-        Write-Verbose "Value not available: $($_.Exception.Message)"
+        Write-VerboseLog "Value not available: $($_.Exception.Message)"
         return $Default
     }
 }
@@ -220,10 +247,11 @@ function Get-BoundCertificate {
     if ($CertificateCache.ContainsKey($CacheKey)) { return $CertificateCache[$CacheKey] }
 
     $Found = $null
+    $Matched = @()
     $Store = New-Object System.Security.Cryptography.X509Certificates.X509Store -ArgumentList $StoreName, 'LocalMachine'
     try {
         $Store.Open('ReadOnly, OpenExistingOnly')
-        $Matched = $Store.Certificates.Find('FindByThumbprint', $Thumbprint, $false)
+        $Matched = @($Store.Certificates.Find('FindByThumbprint', $Thumbprint, $false))
         if ($Matched.Count -gt 0) {
             $Found = ConvertTo-CertificateInfo -Certificate $Matched[0] -StoreName $StoreName -OnlineRevocation:$OnlineRevocation
         }
@@ -235,6 +263,9 @@ function Get-BoundCertificate {
         Write-Warning "Certificate lookup failed for $Thumbprint in LocalMachine\$StoreName : $($_.Exception.Message)"
     }
     finally {
+        foreach ($MatchedCertificate in $Matched) {
+            if ($MatchedCertificate -is [System.IDisposable]) { $MatchedCertificate.Dispose() }
+        }
         $Store.Close()
     }
 
@@ -243,13 +274,8 @@ function Get-BoundCertificate {
 }
 
 # ------------------------------------------------------------------- probe
-$MwaPath = Join-Path $env:windir 'system32\inetsrv\Microsoft.Web.Administration.dll'
-if (-not ('Microsoft.Web.Administration.ServerManager' -as [type])) {
-    if (-not (Test-Path -LiteralPath $MwaPath)) {
-        throw "IIS is not installed on this computer ($MwaPath not found)."
-    }
-    Add-Type -Path $MwaPath
-}
+Import-IisAdministration
+Assert-Administrator
 
 $IisVersion = Get-SafeValue { (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\InetStp').VersionString }
 $OsCaption = Get-SafeValue { (Get-CimInstance -ClassName Win32_OperatingSystem).Caption }
@@ -261,7 +287,7 @@ try {
         $AllSites = @($ServerManager.Sites)
     }
     catch {
-        throw "Could not read the IIS configuration (run as administrator): $($_.Exception.Message)"
+        throw "Could not read the IIS configuration: $($_.Exception.Message)"
     }
 
     # --------------------------------------------------------------- app pools
@@ -432,7 +458,8 @@ try {
 
     [pscustomobject]@{
         PSTypeName                     = 'IisConfiguration'
-        ComputerName                   = [System.Environment]::MachineName
+        Date                           = "$(Get-Date)"
+        ComputerName                   = $env:COMPUTERNAME
         IisVersion                     = $IisVersion
         OsCaption                      = $OsCaption
         Sites                          = $SiteList.ToArray()

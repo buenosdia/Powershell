@@ -48,6 +48,13 @@
           "writeOnly": true,
           "description": "Seconds between set scheduling the restart and Windows restarting."
         },
+        "ignoreReasons": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "enum": ["Component Based Servicing", "Windows Update", "Pending file rename operations", "Computer rename", "Domain join"] },
+          "writeOnly": true,
+          "description": "Reasons that don't count as a pending restart, e.g. pending file renames that an agent writes again after every restart."
+        },
         "restartPending": {
           "type": "boolean",
           "readOnly": true,
@@ -58,6 +65,12 @@
           "items": { "type": "string" },
           "readOnly": true,
           "description": "Why a restart is pending."
+        },
+        "ignoredReasons": {
+          "type": "array",
+          "items": { "type": "string" },
+          "readOnly": true,
+          "description": "Reasons that were found but are listed in ignoreReasons."
         },
         "_inDesiredState": {
           "type": ["boolean", "null"],

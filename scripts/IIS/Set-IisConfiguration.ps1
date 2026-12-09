@@ -5,17 +5,29 @@
 Changes IIS on the local machine: site and app pool state, bindings, certificates, properties, iisreset.
 .DESCRIPTION
 Applies one action given by parameters, or a batch of action objects given to -InputObject.
-Returns one result per action: Action, Target, PreviousValue, NewValue, Changed, Success, Message.
-Actions that are already in the requested state report Changed = False.
+Returns one result per action: Date, ComputerName, Action, Target, PreviousValue, NewValue,
+Changed, Success, Message. Actions that are already in the requested state report
+Changed = False. If anything fails, the results are returned first and then the script throws;
+an assignment ($Result = ...) is then left empty, so use the pipeline or -OutVariable to keep them.
 
 How a batch runs:
-- Every action is checked first. If any check fails (missing site, bad thumbprint, certificate
-  not found or without a private key, ...), nothing is changed.
+- Every action is checked first, against the configuration as it is before the batch. If any
+  check fails (missing site, bad thumbprint, certificate not found or without a private key,
+  a binding another site already uses, ...), nothing is changed.
+- A batch may hold only one action per site binding; put follow-up changes in a second run.
 - Configuration changes (bindings, certificates, properties) are saved together in one commit.
-  If the commit fails, none of them is saved and the state actions are not run.
+  If the commit fails, or one of them is not confirmed, none is saved and the state actions
+  are not run.
 - Then site/app pool state actions and IisReset run in the order given.
 
-Uses Microsoft.Web.Administration (the WebAdministration module is not needed). Run as administrator.
+Things that may surprise you:
+- https bindings without SNI on the same address and port share one certificate in HTTP.sys.
+  Setting a certificate on such a binding changes it for the other sites too (a warning names
+  them). Removing one keeps the certificate in place while another binding still uses it.
+- Values of properties whose name contains "Password" are shown as ***.
+
+Uses Microsoft.Web.Administration (the WebAdministration module is not needed). Run as
+administrator, also with -WhatIf: reading the IIS configuration requires it.
 Every change asks for confirmation; use -Confirm:$false in automation and -WhatIf to preview.
 
 Action objects for -InputObject are hashtables or objects with a Type property plus the fields of
@@ -30,14 +42,19 @@ that action, named like the parameters:
   @{ Type = 'SetAppPoolProperty';    AppPoolName = '...'; Property = 'ProcessModel.IdleTimeout'; Value = '00:30:00' }
   @{ Type = 'IisReset' }
 Name (site or app pool, by Type), Site and StoreName are accepted as aliases.
+.PARAMETER IpAddress
+* (all addresses), an IPv4 address or an IPv6 address.
 .PARAMETER InputObject
 Action objects (see the description). Accepts pipeline input.
 .PARAMETER BindingInformation
 Binding as "ip:port:hostname", for example "*:443:www.example.com".
 .PARAMETER Thumbprint
 Certificate thumbprint. The certificate must be in LocalMachine\<CertificateStoreName> and have a private key.
+Required for an https binding unless SslFlags includes 2.
 .PARAMETER SslFlags
-IIS sslFlags value: 1 = SNI (requires a host name), 2 = central certificate store.
+IIS sslFlags value: 1 = SNI (requires a host name), 2 = central certificate store (the binding
+takes no Thumbprint; add 1 for SNI, so 3 is usual). SetBindingCertificate does not apply to
+central certificate store bindings.
 .PARAMETER Property
 Property name on the site or app pool object; use dots for nested properties, for example
 ProcessModel.IdleTimeout or Recycling.PeriodicRestart.Time. The value is converted to the property's type.
@@ -146,6 +163,58 @@ begin {
     $RuntimeTypes = @('SiteState', 'AppPoolState', 'IisReset')
     $RawActions = New-Object System.Collections.Generic.List[object]
 
+    function Write-VerboseLog {
+        # Verbose text with the date and computer name, so logs from several servers can be merged.
+        param([string]$Message)
+        Write-Verbose "$(Get-Date) [$env:COMPUTERNAME] $Message"
+    }
+
+    function Assert-Administrator {
+        # Throws unless this session is elevated.
+        $Principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+        if (-not $Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw "Run this script as administrator (elevated) on $env:COMPUTERNAME."
+        }
+    }
+
+    function Import-IisAdministration {
+        # Loads Microsoft.Web.Administration from the IIS folder; throws when IIS is not installed.
+        if ('Microsoft.Web.Administration.ServerManager' -as [type]) { return }
+        $AssemblyPath = Join-Path $env:windir 'System32\inetsrv\Microsoft.Web.Administration.dll'
+        if (-not (Test-Path -LiteralPath $AssemblyPath)) {
+            throw "IIS is not installed on $env:COMPUTERNAME ($AssemblyPath not found)."
+        }
+        Add-Type -Path $AssemblyPath
+    }
+
+    function ConvertTo-BindingAddress {
+        # Returns '*', an IPv4 address or a bracketed IPv6 address; throws for anything else.
+        param([string]$Text)
+        $Clean = $Text.Trim()
+        if ($Clean -eq '*') { return '*' }
+        $Parsed = $null
+        if ([System.Net.IPAddress]::TryParse($Clean.Trim('[', ']'), [ref]$Parsed)) {
+            if ($Parsed.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) { return "[$Parsed]" }
+            # TryParse also accepts short forms such as '80'; require four parts.
+            if ($Clean -match '^\d{1,3}(\.\d{1,3}){3}$') { return $Parsed.ToString() }
+        }
+        throw "IpAddress '$Text' is not *, an IPv4 address or an IPv6 address."
+    }
+
+    function Split-BindingInformation {
+        # "ip:port:host" split from the ends, because IPv6 addresses contain colons.
+        param([string]$Info)
+        $Parts = @{ IpAddress = ''; Port = ''; HostName = '' }
+        $LastColon = $Info.LastIndexOf(':')
+        $PortColon = if ($LastColon -gt 0) { $Info.LastIndexOf(':', $LastColon - 1) } else { -1 }
+        if ($PortColon -ge 0) {
+            $Parts.IpAddress = $Info.Substring(0, $PortColon)
+            $Parts.Port = $Info.Substring($PortColon + 1, $LastColon - $PortColon - 1)
+            $Parts.HostName = $Info.Substring($LastColon + 1)
+        }
+        return $Parts
+    }
+
     function Get-ActionField {
         # Returns @{ Found; Value } for the first key present on a hashtable or object.
         param($Raw, [string[]]$Keys)
@@ -221,7 +290,7 @@ begin {
             'AddBinding' {
                 $Spec.Protocol = (Get-ActionText -Raw $Raw -Keys 'Protocol' -Default 'http').ToLowerInvariant()
                 if ($Spec.Protocol -notin 'http', 'https') { throw "AddBinding supports Protocol http or https (got '$($Spec.Protocol)')." }
-                $Spec.IpAddress = Get-ActionText -Raw $Raw -Keys 'IpAddress' -Default '*'
+                $Spec.IpAddress = ConvertTo-BindingAddress -Text (Get-ActionText -Raw $Raw -Keys 'IpAddress' -Default '*')
                 $PortText = Get-ActionText -Raw $Raw -Keys 'Port'
                 $PortNumber = 0
                 if (-not [int]::TryParse([string]$PortText, [ref]$PortNumber) -or $PortNumber -lt 1 -or $PortNumber -gt 65535) {
@@ -250,8 +319,6 @@ begin {
             $ThumbText = Get-ActionText -Raw $Raw -Keys 'Thumbprint'
             $Spec.Thumbprint = $null
             if ($ThumbText) { $Spec.Thumbprint = ConvertTo-NormalizedThumbprint -Text $ThumbText }
-            if ($TypeName -eq 'SetBindingCertificate' -and -not $Spec.Thumbprint) { throw 'SetBindingCertificate requires Thumbprint.' }
-            if ($TypeName -eq 'AddBinding' -and $Spec.Protocol -eq 'https' -and -not $Spec.Thumbprint) { throw 'An https binding requires Thumbprint.' }
             $Spec.CertificateStoreName = Get-ActionText -Raw $Raw -Keys 'CertificateStoreName', 'StoreName' -Default 'My'
             $Spec.SslFlags = $null
             $FlagsText = Get-ActionText -Raw $Raw -Keys 'SslFlags'
@@ -261,6 +328,22 @@ begin {
                     throw "SslFlags must be 0-15 (got '$FlagsText')."
                 }
                 $Spec.SslFlags = $FlagsNumber
+            }
+
+            $CentralStore = $null -ne $Spec.SslFlags -and ($Spec.SslFlags -band 2)
+            if ($TypeName -eq 'SetBindingCertificate') {
+                if (-not $Spec.Thumbprint) { throw 'SetBindingCertificate requires Thumbprint.' }
+                if ($CentralStore) { throw 'SetBindingCertificate cannot set SslFlags 2: a central certificate store binding has no certificate of its own.' }
+            }
+            elseif ($Spec.Protocol -ne 'https') {
+                if ($Spec.Thumbprint) { throw 'Thumbprint was given but Protocol is http; use Protocol https.' }
+                if ($null -ne $Spec.SslFlags -and $Spec.SslFlags -ne 0) { throw 'SslFlags was given but Protocol is http; use Protocol https.' }
+            }
+            elseif ($CentralStore) {
+                if ($Spec.Thumbprint) { throw 'SslFlags 2 (central certificate store) does not take a Thumbprint.' }
+            }
+            elseif (-not $Spec.Thumbprint) {
+                throw 'An https binding requires Thumbprint (or SslFlags 2 for the central certificate store).'
             }
         }
         return $Spec
@@ -324,6 +407,40 @@ begin {
             }
         }
         return $null
+    }
+
+    function Get-BindingFlag {
+        param($Binding)
+        try {
+            return [int]$Binding['sslFlags']
+        }
+        catch {
+            Write-VerboseLog "sslFlags not available for $($Binding.BindingInformation); assuming 0."
+            return 0
+        }
+    }
+
+    function Get-SharedEndpointBinding {
+        # Other https bindings (any site) without SNI or central store on the same ip:port.
+        # HTTP.sys holds one certificate per ip:port for all of them.
+        param($Manager, [string]$SiteName, [string]$Info)
+        $Wanted = Split-BindingInformation -Info $Info
+        foreach ($OtherSite in $Manager.Sites) {
+            foreach ($OtherBinding in $OtherSite.Bindings) {
+                if ($OtherBinding.Protocol -ne 'https') { continue }
+                $OtherInfo = [string]$OtherBinding.BindingInformation
+                if ($OtherSite.Name -eq $SiteName -and $OtherInfo -eq $Info) { continue }
+                $Other = Split-BindingInformation -Info $OtherInfo
+                if ($Other.IpAddress -ne $Wanted.IpAddress -or $Other.Port -ne $Wanted.Port) { continue }
+                if ((Get-BindingFlag -Binding $OtherBinding) -band 3) { continue }
+                [pscustomobject]@{
+                    SiteName = $OtherSite.Name
+                    Info     = $OtherInfo
+                    Hash     = ConvertTo-HexText -Bytes $OtherBinding.CertificateHash
+                    Label    = "'$($OtherSite.Name)' ($OtherInfo)"
+                }
+            }
+        }
     }
 
     function Format-CertificateBinding {
@@ -419,14 +536,20 @@ begin {
                 $Plan.Previous = '<absent>'
                 $Plan.New = '{0} {1}' -f $Spec.Protocol, $Spec.BindingInformation
                 $Existing = Find-SiteBinding -Site $Site -Info $Spec.BindingInformation -ProtocolName $Spec.Protocol
+                $CentralStore = $null -ne $Spec.SslFlags -and ($Spec.SslFlags -band 2)
                 if ($null -ne $Existing) {
                     $Plan.Previous = $Plan.New
                     if ($Spec.Protocol -eq 'https') {
                         $ExistingHash = ConvertTo-HexText -Bytes $Existing.CertificateHash
                         $ExistingStore = [string]$Existing.CertificateStoreName
-                        $ExistingFlags = [int]$Existing['sslFlags']
-                        $Same = ($ExistingHash -eq $Spec.Thumbprint) -and ($ExistingStore -eq $Spec.CertificateStoreName) -and
-                        ($null -eq $Spec.SslFlags -or $ExistingFlags -eq $Spec.SslFlags)
+                        $ExistingFlags = Get-BindingFlag -Binding $Existing
+                        if ($CentralStore) {
+                            $Same = $ExistingFlags -eq $Spec.SslFlags
+                        }
+                        else {
+                            $Same = ($ExistingHash -eq $Spec.Thumbprint) -and ($ExistingStore -eq $Spec.CertificateStoreName) -and
+                            ($null -eq $Spec.SslFlags -or $ExistingFlags -eq $Spec.SslFlags)
+                        }
                         if (-not $Same) {
                             throw "Binding $($Plan.New) already exists with certificate $(Format-CertificateBinding $ExistingHash $ExistingStore $ExistingFlags); use SetBindingCertificate to change it."
                         }
@@ -435,8 +558,25 @@ begin {
                     $Plan.Message = 'Binding already exists.'
                     return
                 }
-                if ($Spec.Protocol -eq 'https') {
+
+                # http and https share HTTP.sys, so the same ip:port:host can exist only once on the server.
+                foreach ($OtherSite in $Manager.Sites) {
+                    foreach ($OtherBinding in $OtherSite.Bindings) {
+                        if ($OtherBinding.Protocol -in 'http', 'https' -and $OtherBinding.BindingInformation -eq $Spec.BindingInformation) {
+                            throw "Binding $($Spec.BindingInformation) is already used by site '$($OtherSite.Name)' ($($OtherBinding.Protocol)); it can exist only once on the server."
+                        }
+                    }
+                }
+
+                if ($Spec.Protocol -eq 'https' -and -not $CentralStore) {
                     Assert-BindingCertificate -Hex $Spec.Thumbprint -Store $Spec.CertificateStoreName
+                    if ($null -eq $Spec.SslFlags -or -not ($Spec.SslFlags -band 1)) {
+                        $Different = @(Get-SharedEndpointBinding -Manager $Manager -SiteName $Spec.SiteName -Info $Spec.BindingInformation |
+                                Where-Object { $_.Hash -ne $Spec.Thumbprint })
+                        if ($Different.Count -gt 0) {
+                            $Plan.Data.Warning = "This binding has no SNI, so its certificate also replaces the one used by $(($Different | ForEach-Object { $_.Label }) -join ', ') on the same address and port."
+                        }
+                    }
                 }
             }
             'RemoveBinding' {
@@ -452,6 +592,19 @@ begin {
                     return
                 }
                 $Plan.Previous = '{0} {1}' -f $Existing.Protocol, $Existing.BindingInformation
+                $Plan.Data.ConfigOnly = $false
+                if ($Existing.Protocol -eq 'https' -and -not ((Get-BindingFlag -Binding $Existing) -band 3)) {
+                    $Sharing = @(Get-SharedEndpointBinding -Manager $Manager -SiteName $Spec.SiteName -Info ([string]$Existing.BindingInformation))
+                    if ($Sharing.Count -gt 0) {
+                        # Remove(Binding) also deletes the HTTP.sys certificate for the ip:port; the others still need it.
+                        $ConfigOnlyRemove = $Site.Bindings.GetType().GetMethod('Remove', [type[]]@($Existing.GetType(), [bool]))
+                        if ($null -eq $ConfigOnlyRemove) {
+                            throw "Removing this binding would also remove the certificate that $(($Sharing | ForEach-Object { $_.Label }) -join ', ') use on the same address and port, and this IIS version cannot keep it."
+                        }
+                        $Plan.Data.ConfigOnly = $true
+                        $Plan.Message = "The HTTP.sys certificate for this address and port is kept: $(($Sharing | ForEach-Object { $_.Label }) -join ', ') still use it."
+                    }
+                }
             }
             'SetBindingCertificate' {
                 $Site = $Manager.Sites[$Spec.SiteName]
@@ -461,7 +614,10 @@ begin {
                 $Plan.Data.Site = $Site
                 $ExistingHash = ConvertTo-HexText -Bytes $Existing.CertificateHash
                 $ExistingStore = [string]$Existing.CertificateStoreName
-                $ExistingFlags = [int]$Existing['sslFlags']
+                $ExistingFlags = Get-BindingFlag -Binding $Existing
+                if ($ExistingFlags -band 2) {
+                    throw "Binding '$($Spec.BindingInformation)' uses the central certificate store (sslFlags $ExistingFlags); it has no certificate to set."
+                }
                 $NewFlags = if ($null -ne $Spec.SslFlags) { $Spec.SslFlags } else { $ExistingFlags }
                 $Plan.Previous = Format-CertificateBinding $ExistingHash $ExistingStore $ExistingFlags
                 $Plan.New = Format-CertificateBinding $Spec.Thumbprint $Spec.CertificateStoreName $NewFlags
@@ -474,6 +630,12 @@ begin {
                     throw 'SslFlags 1 (SNI) requires a binding with a host name.'
                 }
                 Assert-BindingCertificate -Hex $Spec.Thumbprint -Store $Spec.CertificateStoreName
+                if (-not ($NewFlags -band 1)) {
+                    $Sharing = @(Get-SharedEndpointBinding -Manager $Manager -SiteName $Spec.SiteName -Info $Spec.BindingInformation)
+                    if ($Sharing.Count -gt 0) {
+                        $Plan.Data.Warning = "This binding has no SNI, so the new certificate also applies to $(($Sharing | ForEach-Object { $_.Label }) -join ', ') on the same address and port."
+                    }
+                }
             }
             { $_ -in 'SetSiteProperty', 'SetAppPoolProperty' } {
                 if ($Spec.Type -eq 'SetSiteProperty') {
@@ -485,6 +647,8 @@ begin {
                     if ($null -eq $Root) { throw "Application pool '$($Spec.AppPoolName)' not found." }
                 }
                 $Resolved = Resolve-PropertyTarget -Root $Root -Path $Spec.Property
+                # Never show a password: not in the results, the confirmation text or an error.
+                $Secret = $Resolved.Leaf -match 'Password'
                 $NewValue = $Spec.Value
                 $TargetType = $null
                 if ($null -ne $Resolved.Current) { $TargetType = $Resolved.Current.GetType() }
@@ -494,15 +658,23 @@ begin {
                         $NewValue = [System.Management.Automation.LanguagePrimitives]::ConvertTo($NewValue, $TargetType)
                     }
                     catch {
-                        throw "Value '$($Spec.Value)' cannot be converted to $($TargetType.Name) for '$($Spec.Property)': $($_.Exception.Message)"
+                        $ShownValue = if ($Secret) { '***' } else { $Spec.Value }
+                        $Reason = if ($Secret) { 'conversion failed' } else { $_.Exception.Message }
+                        throw "Value '$ShownValue' cannot be converted to $($TargetType.Name) for '$($Spec.Property)': $Reason"
                     }
                 }
                 $Plan.Data.Owner = $Resolved.Owner
                 $Plan.Data.Leaf = $Resolved.Leaf
                 $Plan.Data.Value = $NewValue
+                $Plan.Data.Secret = $Secret
                 $Plan.Previous = [string]$Resolved.Current
                 $Plan.New = [string]$NewValue
-                if ([string]::Equals($Plan.Previous, $Plan.New, [System.StringComparison]::Ordinal)) {
+                $Unchanged = [string]::Equals($Plan.Previous, $Plan.New, [System.StringComparison]::Ordinal)
+                if ($Secret) {
+                    $Plan.Previous = '***'
+                    $Plan.New = '***'
+                }
+                if ($Unchanged) {
                     $Plan.Status = 'NoChange'
                     $Plan.Message = 'Already set.'
                 }
@@ -523,7 +695,12 @@ begin {
                     $Plan.Message = 'Binding already exists.'
                     return
                 }
-                if ($Spec.Protocol -eq 'https') {
+                if ($Spec.Protocol -eq 'https' -and -not $Spec.Thumbprint) {
+                    # Central certificate store: the binding carries no certificate.
+                    $NewBinding = $Site.Bindings.Add($Spec.BindingInformation, 'https')
+                    $NewBinding['sslFlags'] = $Spec.SslFlags
+                }
+                elseif ($Spec.Protocol -eq 'https') {
                     $Hash = ConvertTo-ThumbprintByteArray -Hex $Spec.Thumbprint
                     $FlagsType = 'Microsoft.Web.Administration.SslFlags' -as [type]
                     if ($null -ne $Spec.SslFlags -and $null -ne $FlagsType) {
@@ -545,7 +722,12 @@ begin {
                     $Plan.Message = 'Binding not present.'
                     return
                 }
-                $Plan.Data.Site.Bindings.Remove($Existing)
+                if ($Plan.Data.ConfigOnly) {
+                    $Plan.Data.Site.Bindings.Remove($Existing, $true)
+                }
+                else {
+                    $Plan.Data.Site.Bindings.Remove($Existing)
+                }
             }
             'SetBindingCertificate' {
                 $Existing = Find-SiteBinding -Site $Plan.Data.Site -Info $Spec.BindingInformation -ProtocolName 'https'
@@ -555,7 +737,7 @@ begin {
             }
             { $_ -in 'SetSiteProperty', 'SetAppPoolProperty' } {
                 $Plan.Data.Owner.($Plan.Data.Leaf) = $Plan.Data.Value
-                $Plan.New = [string]$Plan.Data.Owner.($Plan.Data.Leaf)
+                if (-not $Plan.Data.Secret) { $Plan.New = [string]$Plan.Data.Owner.($Plan.Data.Leaf) }
             }
         }
         $Plan.Status = 'Staged'
@@ -602,29 +784,35 @@ begin {
         }
         $Plan.Status = 'Done'
     }
+
+    Import-IisAdministration
+    Assert-Administrator
+
+    # An action given by parameters is collected here, not in process: Windows PowerShell 5.1
+    # started with -File and a redirected, empty standard input never runs the process block.
+    if ($PSCmdlet.ParameterSetName -ne 'InputObject') {
+        $Raw = @{ Type = $PSCmdlet.ParameterSetName }
+        foreach ($Name in $PSBoundParameters.Keys) {
+            if ($Name -notin 'AddBinding', 'RemoveBinding', 'IisReset', 'WhatIf', 'Confirm', 'Verbose', 'Debug') {
+                $Raw[$Name] = $PSBoundParameters[$Name]
+            }
+        }
+        if ($PSCmdlet.ParameterSetName -eq 'SiteState') { $Raw.State = $SiteState }
+        if ($PSCmdlet.ParameterSetName -eq 'AppPoolState') { $Raw.State = $AppPoolState }
+        if ($PSCmdlet.ParameterSetName -eq 'AddBinding') {
+            if (-not $PSBoundParameters.ContainsKey('Protocol')) { $Raw.Protocol = 'http' }
+            $Raw.IpAddress = $IpAddress
+            $Raw.HostName = $HostName
+        }
+        if ($PSCmdlet.ParameterSetName -in 'AddBinding', 'SetBindingCertificate') { $Raw.CertificateStoreName = $CertificateStoreName }
+        $RawActions.Add($Raw)
+    }
 }
 
 process {
     if ($PSCmdlet.ParameterSetName -eq 'InputObject') {
         foreach ($Item in $InputObject) { $RawActions.Add($Item) }
-        return
     }
-
-    $Raw = @{ Type = $PSCmdlet.ParameterSetName }
-    foreach ($Name in $PSBoundParameters.Keys) {
-        if ($Name -notin 'AddBinding', 'RemoveBinding', 'IisReset', 'WhatIf', 'Confirm', 'Verbose', 'Debug') {
-            $Raw[$Name] = $PSBoundParameters[$Name]
-        }
-    }
-    if ($PSCmdlet.ParameterSetName -eq 'SiteState') { $Raw.State = $SiteState }
-    if ($PSCmdlet.ParameterSetName -eq 'AppPoolState') { $Raw.State = $AppPoolState }
-    if ($PSCmdlet.ParameterSetName -eq 'AddBinding') {
-        if (-not $PSBoundParameters.ContainsKey('Protocol')) { $Raw.Protocol = 'http' }
-        $Raw.IpAddress = $IpAddress
-        $Raw.HostName = $HostName
-    }
-    if ($PSCmdlet.ParameterSetName -in 'AddBinding', 'SetBindingCertificate') { $Raw.CertificateStoreName = $CertificateStoreName }
-    $RawActions.Add($Raw)
 }
 
 end {
@@ -639,7 +827,7 @@ end {
             $TypeText = [string](Get-ActionField -Raw $RawAction -Keys 'Type').Value
         }
         catch {
-            Write-Verbose "Action $Position has no readable Type."
+            Write-VerboseLog "Action $Position has no readable Type."
         }
         $Plan = Get-EmptyPlan -Index $Position -ActionName $TypeText -Target "Action #$($Position + 1)"
         try {
@@ -662,21 +850,36 @@ end {
         $Plans.Add($Plan)
     }
 
+    # Every action is checked against the configuration before the batch, so two actions on the
+    # same binding (or the same new binding on two sites) cannot be checked properly: refuse them.
+    $BindingPlans = @($Plans | Where-Object { $_.Status -eq 'Pending' -and $_.Action -in 'AddBinding', 'RemoveBinding', 'SetBindingCertificate' })
+    foreach ($Group in @($BindingPlans | Group-Object -Property { "$($_.Spec.SiteName)|$($_.Spec.BindingInformation)".ToLowerInvariant() })) {
+        if ($Group.Count -lt 2) { continue }
+        foreach ($Plan in $Group.Group) {
+            $Plan.Status = 'Invalid'
+            $Plan.Message = "$($Group.Count) actions in this batch target binding '$($Plan.Spec.BindingInformation)' on site '$($Plan.Spec.SiteName)'; only one per binding is allowed. Run the others in a second batch."
+        }
+    }
+    $AddPlans = @($Plans | Where-Object { $_.Status -eq 'Pending' -and $_.Action -eq 'AddBinding' })
+    foreach ($Group in @($AddPlans | Group-Object -Property { "$($_.Spec.BindingInformation)".ToLowerInvariant() })) {
+        if ($Group.Count -lt 2) { continue }
+        foreach ($Plan in $Group.Group) {
+            $Plan.Status = 'Invalid'
+            $Plan.Message = "$($Group.Count) AddBinding actions in this batch use '$($Plan.Spec.BindingInformation)'; two sites cannot share a binding."
+        }
+    }
+
     # ------------------------------------------------------- open IIS config
     $Manager = $null
     $Failure = $null
+    $BatchDeclined = $false
     try {
-        if (-not ('Microsoft.Web.Administration.ServerManager' -as [type])) {
-            $MwaPath = Join-Path $env:windir 'system32\inetsrv\Microsoft.Web.Administration.dll'
-            if (-not (Test-Path -LiteralPath $MwaPath)) { throw "IIS is not installed on this computer ($MwaPath not found)." }
-            Add-Type -Path $MwaPath -ErrorAction Stop
-        }
         $Manager = New-Object Microsoft.Web.Administration.ServerManager
         try {
             [void]$Manager.Sites.Count
         }
         catch {
-            throw "Could not read the IIS configuration (run as administrator): $($_.Exception.Message)"
+            throw "Could not read the IIS configuration: $($_.Exception.Message)"
         }
 
         # ----------------------------------------------------- validate all
@@ -706,9 +909,13 @@ end {
         if (-not $Failure) {
             foreach ($Plan in $Plans) {
                 if ($Plan.Phase -ne 'Config' -or $Plan.Status -ne 'Pending') { continue }
+                if ($Plan.Data['Warning']) { Write-Warning "$($Plan.Target): $($Plan.Data['Warning'])" }
                 if (-not $PSCmdlet.ShouldProcess($Plan.Target, "$($Plan.Action): '$($Plan.Previous)' -> '$($Plan.New)'")) {
                     $Plan.Status = 'Declined'
-                    continue
+                    if ($WhatIfPreference) { continue }
+                    # All or nothing: one change that is not confirmed cancels the whole batch.
+                    $BatchDeclined = $true
+                    break
                 }
                 try {
                     Invoke-ConfigChange -Plan $Plan
@@ -722,10 +929,14 @@ end {
             }
 
             $Staged = @($Plans | Where-Object { $_.Status -eq 'Staged' })
-            if ($Failure) {
-                foreach ($Plan in $Staged) {
-                    $Plan.Status = 'Skipped'
-                    $Plan.Message = 'Not applied: another configuration change failed; nothing was committed.'
+            if ($Failure -or $BatchDeclined) {
+                $SkipText = 'Not applied: another configuration change failed; nothing was committed.'
+                if ($BatchDeclined) { $SkipText = 'Not applied: another action in the batch was not confirmed; nothing was changed.' }
+                foreach ($Plan in $Plans) {
+                    if ($Plan.Status -eq 'Staged' -or ($Plan.Phase -eq 'Config' -and $Plan.Status -eq 'Pending')) {
+                        $Plan.Status = 'Skipped'
+                        $Plan.Message = $SkipText
+                    }
                 }
             }
             elseif ($Staged.Count -gt 0) {
@@ -745,18 +956,20 @@ end {
                 }
             }
 
-            if ($Failure) {
+            if ($Failure -or $BatchDeclined) {
+                $SkipText = 'Not run because the configuration changes failed.'
+                if ($BatchDeclined) { $SkipText = 'Not run: a configuration change in the batch was not confirmed.' }
                 foreach ($Plan in $Plans) {
                     if ($Plan.Phase -eq 'Runtime' -and $Plan.Status -eq 'Pending') {
                         $Plan.Status = 'Skipped'
-                        $Plan.Message = 'Not run because the configuration changes failed.'
+                        $Plan.Message = $SkipText
                     }
                 }
             }
         }
 
         # ---------------------------------- state actions and iisreset, in order
-        if (-not $Failure -and @($Plans | Where-Object { $_.Phase -eq 'Runtime' -and $_.Status -eq 'Pending' }).Count -gt 0) {
+        if (-not $Failure -and -not $BatchDeclined -and @($Plans | Where-Object { $_.Phase -eq 'Runtime' -and $_.Status -eq 'Pending' }).Count -gt 0) {
             # Fresh view of the committed configuration.
             $Manager.Dispose()
             $Manager = New-Object Microsoft.Web.Administration.ServerManager
@@ -805,15 +1018,26 @@ end {
             'Declined' {
                 if ($WhatIfPreference) {
                     $Success = $true
-                    $Message = 'WhatIf: would change.'
+                    $Would = switch ($Plan.Action) {
+                        'SiteState' { "$($Plan.Spec.State.ToLowerInvariant()) the site" }
+                        'AppPoolState' { "$($Plan.Spec.State.ToLowerInvariant()) the application pool" }
+                        'IisReset' { 'run iisreset /restart' }
+                        default { "change '$($Plan.Previous)' to '$($Plan.New)'" }
+                    }
+                    $Message = "WhatIf: would $Would."
+                    if ($Plan.Message) { $Message = "$Message $($Plan.Message)" }
+                    elseif ($Plan.Data['Warning']) { $Message = "$Message $($Plan.Data['Warning'])" }
                 }
                 else {
                     $Message = 'Skipped: not confirmed.'
                 }
             }
         }
+        if ($Plan.Status -eq 'Done' -and -not $Message -and $Plan.Data['Warning']) { $Message = $Plan.Data['Warning'] }
         [pscustomobject]@{
             PSTypeName    = 'IisConfiguration.ChangeResult'
+            Date          = "$(Get-Date)"
+            ComputerName  = $env:COMPUTERNAME
             Action        = $Plan.Action
             Target        = $Plan.Target
             PreviousValue = $Plan.Previous
@@ -824,13 +1048,12 @@ end {
         }
     }
 
+    # The results above come first; then fail for real, so -File and callers see the failure.
     if ($Failure) {
-        Write-Error -Message $Failure -Category InvalidOperation
+        throw $Failure
     }
-    else {
-        $FailedCount = @($Plans | Where-Object { $_.Status -eq 'Failed' }).Count
-        if ($FailedCount -gt 0) {
-            Write-Error -Message "$FailedCount action(s) failed; see the results for details." -Category InvalidOperation
-        }
+    $FailedCount = @($Plans | Where-Object { $_.Status -eq 'Failed' }).Count
+    if ($FailedCount -gt 0) {
+        throw "$FailedCount action(s) failed; see the results for details."
     }
 }

@@ -24,7 +24,10 @@ test doesn't judge them, and the state echoes them back as given.
 
 Things that may surprise you:
   - All operations need an elevated session (DISM refuses to run otherwise).
-  - A name DISM does not know makes set fail before anything is installed.
+  - A name DISM does not know makes set fail before anything is installed. So does a
+    sourcePaths folder that doesn't exist, and a feature whose files were removed from
+    the image when there is no sourcePaths and limitAccess is true.
+  - Names are matched without regard to case; notInstalled lists them as DISM spells them.
   - .NET 3.5 (NetFx3) has no payload on Server images: give sourcePaths (a "sources\sxs"
     folder of the matching Server ISO) or set limitAccess to false so DISM may use
     Windows Update. Windows Update refuses the download in a remote (WinRM) session
@@ -73,15 +76,16 @@ $Worker = {
 
     function Get-FeatureReport {
         param([string[]]$FeatureName)
-        $StateByName = @{}
+        # The lookup ignores case, but DISM wants its own spelling when enabling: report that one.
+        $FeatureByName = @{}
         foreach ($Feature in Get-WindowsOptionalFeature -Online) {
-            $StateByName[$Feature.FeatureName] = [string]$Feature.State
+            $FeatureByName[$Feature.FeatureName] = $Feature
         }
+        $Known = @($FeatureName | Where-Object { $FeatureByName.ContainsKey($_) } | ForEach-Object { $FeatureByName[$_] })
         [pscustomobject]@{
-            NotInstalled = [string[]]@($FeatureName | Where-Object {
-                    $StateByName.ContainsKey($_) -and $StateByName[$_] -notin 'Enabled', 'EnablePending'
-                })
-            Unknown      = [string[]]@($FeatureName | Where-Object { -not $StateByName.ContainsKey($_) })
+            NotInstalled   = [string[]]@($Known | Where-Object { "$($_.State)" -notin 'Enabled', 'EnablePending' } | ForEach-Object { $_.FeatureName })
+            PayloadRemoved = [string[]]@($Known | Where-Object { "$($_.State)" -eq 'DisabledWithPayloadRemoved' } | ForEach-Object { $_.FeatureName })
+            Unknown        = [string[]]@($FeatureName | Where-Object { -not $FeatureByName.ContainsKey($_) })
         }
     }
 
@@ -99,14 +103,16 @@ $Worker = {
         throw 'WebServer/IisFeatures needs an elevated session (DISM).'
     }
 
-    $FeatureNames = [string[]]@(Get-InputValue $Desired 'features' @() | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Sort-Object -Unique)
+    # The state echoes features exactly as given; the work uses the trimmed, de-duplicated names.
+    $GivenFeatures = [string[]]@(Get-InputValue $Desired 'features' @() | ForEach-Object { "$_" })
+    $FeatureNames = [string[]]@($GivenFeatures | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Sort-Object -Unique)
     if ($FeatureNames.Count -eq 0) { throw 'The features property needs at least one DISM feature name.' }
     $SourcePaths = [string[]]@(Get-InputValue $Desired 'sourcePaths' @() | Where-Object { $_ })
     $LimitAccess = [bool](Get-InputValue $Desired 'limitAccess' $true)
     $EnableAll = [bool](Get-InputValue $Desired 'enableAll' $true)
 
     $Report = Get-FeatureReport -FeatureName $FeatureNames
-    $State = ConvertTo-ResourceState -FeatureName $FeatureNames -Report $Report
+    $State = ConvertTo-ResourceState -FeatureName $GivenFeatures -Report $Report
 
     if ($Operation -eq 'test') {
         $State['_inDesiredState'] = ($Report.NotInstalled.Count -eq 0 -and $Report.Unknown.Count -eq 0)
@@ -116,6 +122,15 @@ $Worker = {
             throw "DISM doesn't know these features: $($Report.Unknown -join ', '). Nothing was installed. List the names with: dism /online /get-features"
         }
         if ($Report.NotInstalled.Count -gt 0) {
+            $PayloadRemedy = 'Give sourcePaths (the sources\sxs folder of the matching Windows Server ISO), or set limitAccess to false so DISM may use Windows Update (which refuses the download in a remote WinRM session).'
+            # A 'wim:' or 'esd:' source is an image file with an index, not a folder.
+            $MissingSources = @($SourcePaths | Where-Object { $_ -notmatch '^(wim|esd):' -and -not (Test-Path -LiteralPath $_) })
+            if ($MissingSources.Count -gt 0) {
+                throw "These sourcePaths don't exist on $([System.Environment]::MachineName): $($MissingSources -join ', '). Nothing was installed."
+            }
+            if ($Report.PayloadRemoved.Count -gt 0 -and $SourcePaths.Count -eq 0 -and $LimitAccess) {
+                throw "The files of these features were removed from this Windows image: $($Report.PayloadRemoved -join ', '). Nothing was installed. $PayloadRemedy"
+            }
             $Target = "$($Report.NotInstalled.Count) feature(s): $($Report.NotInstalled -join ', ')"
             if ($PSCmdlet.ShouldProcess($Target, 'Enable Windows optional features')) {
                 $EnableParameters = @{
@@ -127,8 +142,18 @@ $Worker = {
                 }
                 if ($SourcePaths.Count -gt 0) { $EnableParameters.Source = $SourcePaths }
                 Write-Verbose "Enabling $Target"
-                $Results = @(Enable-WindowsOptionalFeature @EnableParameters)
-                $State = ConvertTo-ResourceState -FeatureName $FeatureNames -Report (Get-FeatureReport -FeatureName $FeatureNames)
+                try {
+                    $Results = @(Enable-WindowsOptionalFeature @EnableParameters)
+                }
+                catch {
+                    $ErrorCode = '0x{0:x8}' -f $_.Exception.HResult
+                    if ("$ErrorCode $($_.Exception.Message)" -match '0x800f081f|0x800f0906|0x800f0907|source files could not be found') {
+                        # A parent feature that enableAll pulls in (NetFx3, for example) can be the one without files.
+                        throw "DISM could not find the files of a feature ($ErrorCode): $($_.Exception.Message) $PayloadRemedy"
+                    }
+                    throw
+                }
+                $State = ConvertTo-ResourceState -FeatureName $GivenFeatures -Report (Get-FeatureReport -FeatureName $FeatureNames)
                 if (@($Results | Where-Object { $_.RestartNeeded }).Count -gt 0) {
                     $State['_restartRequired'] = @(@{ system = [System.Environment]::MachineName })
                 }
@@ -148,6 +173,15 @@ $Worker = {
 
 $Shell = $null
 try {
+    # dsc sends and reads UTF-8; the console code page of a server may be something else.
+    try {
+        $Utf8 = New-Object System.Text.UTF8Encoding($false)
+        [Console]::InputEncoding = $Utf8
+        [Console]::OutputEncoding = $Utf8
+    }
+    catch {
+        Write-DscTrace -Level debug -Message "Could not set the console encoding to UTF-8: $($_.Exception.Message)"
+    }
     $InputText = [Console]::In.ReadToEnd()
     $Desired = if ([string]::IsNullOrWhiteSpace($InputText)) { $null } else { $InputText | ConvertFrom-Json }
 

@@ -15,7 +15,8 @@
 #   change and step 3 runs). With allowRestart true, step 2 schedules the restart itself,
 #   restartDelaySeconds later, then stops the same way. Nothing runs set again after the
 #   restart. A restart that was pending before you started (pending file renames count)
-#   stops set too.
+#   stops set too. Where an agent writes pending file renames again after every restart,
+#   set could never pass: list that reason in ignoreRestartReasons.
 #
 # What it needs
 #   Everything both pieces need (see their headers), with IisFeatures.dsc.config.yaml and
@@ -31,6 +32,13 @@
 #   - dsc 3.3 rejects a one-item array as a parameter value ("is not an array") and
 #     reads a parameter set either all plain or all wrapped as { value: ... }. In the
 #     iisFeatures and webPrerequisites sections, wrap every value, as in the example.
+#     ignoreRestartReasons usually has one item, so wrap the top-level values too:
+#       parameters:
+#         ignoreRestartReasons: { value: [ 'Pending file rename operations' ] }
+#         allowRestart: { value: true }
+#   - The Hosting Bundle channel defaults to LatestLts; dotNetChannel is a list, so several
+#     channels can be kept side by side. See WebPrerequisites.dsc.config.yaml before
+#     choosing Latest.
 #   - A scheduled restart can be cancelled on the server with: shutdown /a
 #
 # How to run (elevated, from this folder)
@@ -47,7 +55,8 @@
 #       net35SourcePaths: { value: [ 'D:\sources\sxs' ] }
 #       includeManagementTools: { value: false }
 #     webPrerequisites:
-#       dotNetChannel: { value: LatestLts }
+#       dotNetChannel: { value: [ '10.0', '11.0' ] }
+#       sourcePath: { value: 'D:\Installers' }
 $schema: https://aka.ms/dsc/schemas/v3/bundled/config/document.json
 directives:
   securityContext: elevated
@@ -59,7 +68,7 @@ parameters:
   webPrerequisites:
     type: object
     defaultValue: {}
-    description: Parameters for WebPrerequisites.dsc.config.yaml (for example packages, dotNetChannel, restartIis).
+    description: Parameters for WebPrerequisites.dsc.config.yaml (for example packages, dotNetChannel, sourcePath, proxy, restartIis).
   allowRestart:
     type: bool
     defaultValue: false
@@ -70,6 +79,10 @@ parameters:
     minValue: 0
     maxValue: 3600
     description: Seconds between scheduling the restart and Windows restarting.
+  ignoreRestartReasons:
+    type: array
+    defaultValue: []
+    description: Reasons that don't count as a pending restart - Component Based Servicing, Windows Update, Pending file rename operations, Computer rename, Domain join.
 resources:
   - name: IIS features
     type: Microsoft.DSC/Include
@@ -83,6 +96,7 @@ resources:
     properties:
       allowRestart: "[parameters('allowRestart')]"
       restartDelaySeconds: "[parameters('restartDelaySeconds')]"
+      ignoreReasons: "[parameters('ignoreRestartReasons')]"
   - name: Web server prerequisites
     type: Microsoft.DSC/Include
     dependsOn:
