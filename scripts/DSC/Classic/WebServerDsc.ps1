@@ -16,7 +16,8 @@ The configuration:
   - creates the web root and grants NTFS rights; shares it only if -ShareName is given
   - if Web-ASP is in -WindowsFeature (it isn't by default), turns classic ASP debugging,
     browser error output and parent paths OFF
-  - sets MSDTC network security (Mutual authentication, no inbound/outbound)
+  - sets MSDTC network security (Mutual authentication, no inbound/outbound) and turns
+    SNA LU 6.2 (mainframe) transactions off, although Windows has them on
 
 Every insecure setting of the original build is off by default and has a parameter
 to loosen it per server.
@@ -120,6 +121,10 @@ MSDTC network authentication: Mutual (default), Incoming or NoAuth.
 Allows inbound MSDTC network transactions (off by default).
 .PARAMETER DtcOutboundTransactions
 Allows outbound MSDTC network transactions (off by default).
+.PARAMETER DtcLuTransactions
+Leaves MSDTC SNA LU 6.2 transactions on, as Windows has them. They are only used to
+run transactions with IBM mainframes through Host Integration Server; without this
+switch they are turned off.
 .EXAMPLE
 . .\WebServerDsc.ps1
 $Packages = @(
@@ -243,7 +248,9 @@ Configuration WebServerDsc {
 
         [switch]$DtcInboundTransactions,
 
-        [switch]$DtcOutboundTransactions
+        [switch]$DtcOutboundTransactions,
+
+        [switch]$DtcLuTransactions
     )
 
     Import-DscResource -ModuleName PSDesiredStateConfiguration
@@ -730,18 +737,19 @@ Configuration WebServerDsc {
         $DtcAuthLevel = $DtcAuthenticationLevel
         $DtcInbound = [string][bool]$DtcInboundTransactions
         $DtcOutbound = [string][bool]$DtcOutboundTransactions
+        $DtcLu = [string][bool]$DtcLuTransactions
 
         Script MsdtcNetworkSetting {
             GetScript  = {
                 $Setting = Get-DtcNetworkSetting -DtcName 'Local'
-                @{ Result = "AuthenticationLevel=$($Setting.AuthenticationLevel); Inbound=$($Setting.InboundTransactionsEnabled); Outbound=$($Setting.OutboundTransactionsEnabled)" }
+                @{ Result = "AuthenticationLevel=$($Setting.AuthenticationLevel); Inbound=$($Setting.InboundTransactionsEnabled); Outbound=$($Setting.OutboundTransactionsEnabled); LU=$($Setting.LUTransactionsEnabled)" }
             }
             TestScript = {
                 $Setting = Get-DtcNetworkSetting -DtcName 'Local'
                 ($Setting.AuthenticationLevel -eq $using:DtcAuthLevel) -and
                 ([string]$Setting.InboundTransactionsEnabled -eq $using:DtcInbound) -and
                 ([string]$Setting.OutboundTransactionsEnabled -eq $using:DtcOutbound) -and
-                (-not $Setting.LUTransactionsEnabled) -and
+                ([string]$Setting.LUTransactionsEnabled -eq $using:DtcLu) -and
                 (-not $Setting.RemoteClientAccessEnabled) -and
                 (-not $Setting.RemoteAdministrationAccessEnabled) -and
                 (-not $Setting.XATransactionsEnabled)
@@ -753,7 +761,7 @@ Configuration WebServerDsc {
                     AuthenticationLevel               = $using:DtcAuthLevel
                     InboundTransactionsEnabled        = ($using:DtcInbound -eq 'True')
                     OutboundTransactionsEnabled       = ($using:DtcOutbound -eq 'True')
-                    LUTransactionsEnabled             = $false
+                    LUTransactionsEnabled             = ($using:DtcLu -eq 'True')
                     RemoteClientAccessEnabled         = $false
                     RemoteAdministrationAccessEnabled = $false
                     XATransactionsEnabled             = $false
