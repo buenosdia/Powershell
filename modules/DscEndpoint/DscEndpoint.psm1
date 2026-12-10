@@ -56,7 +56,8 @@ function Get-DscEndpointPrerequisite {
 
         Output is a single compressed JSON string (not objects) so it survives JEA / NoLanguage endpoints. Pipe to
         ConvertFrom-Json to inspect it locally. A dsc.exe that cannot be read reports "sha256": null and
-        "readable": false instead of failing the call.
+        "readable": false instead of failing the call; a managed dsc.exe that cannot start reports an empty
+        "versionOutput". PSDesiredStateConfiguration 1.1 is listed under PowerShell 7 endpoints too.
 
     .EXAMPLE
         Get-DscEndpointPrerequisite | ConvertFrom-Json
@@ -117,7 +118,14 @@ function Get-DscEndpointPrerequisite {
             $ManagedDscExe = Join-Path -Path (Join-Path -Path $Root -ChildPath $Current) -ChildPath 'dsc.exe'
             if (Test-Path -LiteralPath $ManagedDscExe -PathType Leaf) {
                 # The one dynamic invocation in this module: a path built here from a validated version string.
-                $VersionOutput = & $ManagedDscExe --version 2>&1 | Select-Object -First 1
+                # A dsc.exe that can't start (locked, blocked) is reported with no version, not thrown.
+                try {
+                    $VersionOutput = & $ManagedDscExe --version 2>&1 | Select-Object -First 1
+                }
+                catch {
+                    Write-Verbose -Message ("Could not run '{0}': {1}" -f $ManagedDscExe, $_.Exception.Message)
+                    $VersionOutput = $null
+                }
                 $ManagedHash = Get-DscEndpointFileSha256 -Path $ManagedDscExe
                 $Managed = [ordered]@{
                     path           = $ManagedDscExe
@@ -151,8 +159,12 @@ function Get-DscEndpointPrerequisite {
         }
     }
 
+    # PowerShell 7 hides Windows PowerShell-only modules (PSDesiredStateConfiguration 1.1)
+    # unless told otherwise, so both endpoints report the same list.
+    $ListArguments = @{ ListAvailable = $true; Name = 'PSDesiredStateConfiguration' }
+    if ($PSVersionTable.PSVersion.Major -ge 6) { $ListArguments['SkipEditionCheck'] = $true }
     $DscModules = @()
-    foreach ($Module in @(Get-Module -ListAvailable -Name 'PSDesiredStateConfiguration')) {
+    foreach ($Module in @(Get-Module @ListArguments)) {
         $DscModules += [ordered]@{ name = $Module.Name; version = $Module.Version.ToString() }
     }
 

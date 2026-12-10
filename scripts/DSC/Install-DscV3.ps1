@@ -731,8 +731,10 @@ if ($NeedsBinaries) {
                 }
             }
             $ExtractFolder = Join-Path $WorkFolder 'extract'
-            # -Verbose:$false: one line per extracted file would bury this script's own messages.
-            Expand-Archive -LiteralPath $ZipPath -DestinationPath $ExtractFolder -Verbose:$false
+            # ZipFile, not Expand-Archive: under 5.1 Expand-Archive prints "Performing the operation"
+            # lines even with -Verbose:$false. It also refuses entries that point outside the folder.
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $ExtractFolder)
             $ExtractedExe = Get-ChildItem -LiteralPath $ExtractFolder -Filter 'dsc.exe' -Recurse -File | Select-Object -First 1
             if ($null -eq $ExtractedExe) {
                 throw "$ZipName contains no dsc.exe. Nothing was installed."

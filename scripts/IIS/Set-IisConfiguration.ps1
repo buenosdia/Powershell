@@ -1108,8 +1108,9 @@ begin {
             'IisReset' {
                 $Output = (& $Plan.Data.ExePath /restart 2>&1 | Out-String).Trim()
                 $ExitCode = $LASTEXITCODE
-                if ($ExitCode -ne 0) { throw "iisreset failed with exit code $ExitCode. $Output" }
-                $Plan.Message = $Output
+                # Its output goes to Verbose; the row gets one line (the default 'IIS restarted.').
+                if ($ExitCode -ne 0) { throw "iisreset failed with exit code $ExitCode. $(($Output -split '\s*\r?\n\s*' | Where-Object { $_ }) -join ' ')" }
+                Write-VerboseLog "iisreset: $(($Output -split '\s*\r?\n\s*' | Where-Object { $_ }) -join ' ')"
             }
         }
         $Plan.Status = 'Done'
