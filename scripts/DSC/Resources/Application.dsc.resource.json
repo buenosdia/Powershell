@@ -85,9 +85,9 @@
         },
         "majorVersion": {
           "type": "integer",
-          "minimum": 21,
+          "minimum": 18,
           "maximum": 99,
-          "description": "SSMS only: the major release branch. Default 22."
+          "description": "SSMS only: the major release branch. Default 22. 18-20 (setup bundles) only with ensure Absent."
         },
         "noWeb": {
           "type": "boolean",

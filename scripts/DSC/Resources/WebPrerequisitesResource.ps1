@@ -125,7 +125,9 @@ $Worker = {
         packages      = $Packages
         dotNetChannel = $DotNetChannelInput
         results       = @($Results | ForEach-Object {
-                $Version = if ($Planned) { $_.LatestVersion } else { $_.Version }
+                # A plan shows the version a package would move to; a package that wouldn't change
+                # keeps the version get reports, so dsc lists no difference for it.
+                $Version = if ($Planned -and -not $_.UpToDate -and $_.LatestVersion) { $_.LatestVersion } else { $_.Version }
                 [ordered]@{
                     name             = $_.Name
                     channel          = "$($_.Channel)"

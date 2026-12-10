@@ -31,7 +31,7 @@ modules/
 | IIS | IIS installed; `Install-WebServerPrerequisite.ps1` needs outbound HTTPS or `-SourcePath` |
 | Nutanix | Prism Central with the v4 API |
 | TLS | `TlsBaseline.psd1` in the same folder as the three scripts |
-| Windows | The feature scripts need Windows Server; `Invoke-RemoteScript.ps1` needs PowerShell remoting (WinRM) to the servers |
+| Windows | The feature scripts need Windows Server; `Copy-RemoteModule.ps1` needs PowerShell remoting (WinRM) to the servers |
 
 ## How the scripts behave
 
@@ -58,12 +58,20 @@ Windows PowerShell 5.1 can't pass `-Confirm:$false` through `-File`; use `-Comma
 
 When a script throws after returning some rows, `$Rows = .\Script.ps1` leaves `$Rows` empty. Use `-OutVariable Rows` to keep them.
 
-**Running on other servers.** The scripts act on the machine they run on. `scripts\Windows\Invoke-RemoteScript.ps1` runs one on several servers at once over PowerShell remoting: it copies the script's folder to each server (so scripts that load a file next to them, such as the TLS scripts and `Update-*.ps1`, work), runs it with named parameters, returns every server's rows, and deletes the copy. `-WhatIf`, `-Confirm` and `-Verbose` are passed on.
+**Running on other servers.** Without `-ComputerName`, a script acts on the machine it runs on. With `-ComputerName web01, web02`, it runs on those servers instead, all at once, over PowerShell remoting (WinRM), and returns every server's rows; `ComputerName` in each row is the server's name. This computer's own names (`localhost`, `.`, its name) run here, so `-ComputerName localhost, web01` covers both. The other parameters, including `-WhatIf`, `-Confirm` and `-Verbose`, are passed on, so the same command works locally and remotely.
 
 ```powershell
-.\scripts\Windows\Invoke-RemoteScript.ps1 -ComputerName web01, web02 -Path .\scripts\TLS\Test-TlsConfiguration.ps1 | Where-Object { -not $_.Compliant }
-.\scripts\Windows\Invoke-RemoteScript.ps1 -ComputerName web01 -Path .\scripts\IIS\Restart-IisAppPool.ps1 -Parameters @{ AppPoolName = 'ContosoApi' } -WhatIf
+.\scripts\TLS\Test-TlsConfiguration.ps1 -ComputerName web01, web02 -UseSSL | Where-Object { -not $_.Compliant }
+.\scripts\IIS\Restart-IisAppPool.ps1 -AppPoolName ContosoApi -ComputerName web01, web02 -UseSSL -WhatIf
 ```
+
+- `-Credential`, `-UseSSL` (HTTPS, port 5986), `-ConfigurationName` (e.g. `PowerShell.7`, administrators only) and `-SessionOption` set up the connection. The default session option has no operation time-out, so long installs aren't cut off. Pass `-Credential` and `-SessionOption` with `-Command`, not `-File`.
+- Paths given as parameters (`-InstallerPath`, `-SourcePath`, `-LogPath` and so on) are paths **on each server**. A share works only if the server's computer account can read it, because your credentials don't pass on from the server; for the same reason, give `-ProxyCredential` when a proxy needs credentials.
+- A failure on one server doesn't stop the others. A server that can't be reached, or where the script fails, still returns a row with the usual columns: `Date`, `ComputerName`, the error message in `Message` (or `Detail` / `Problems` for scripts whose rows have those instead), `Changed = False`, and the other columns empty. Every row of a script has the same columns, so the results of several servers go into one CSV with `Export-Csv`. After all rows, one error lists the servers that failed, so the exit code is still non-zero (use `-OutVariable` to keep the rows).
+- Under `-Confirm`, or when a script would prompt anyway, the servers run one at a time so the prompts don't mix.
+- The TLS scripts and `Install-WebServerPrerequisite.ps1` copy their folder to the server's temp folder for the run and delete it afterwards, also under `-WhatIf`. Other scripts are sent as text and write nothing to the server.
+- An empty `-ComputerName` (for example from an empty server list) is an error; it never falls back to this computer.
+- The Nutanix scripts (which call Prism Central from your machine) and the DSC configurations and resources don't take `-ComputerName`.
 
 ## Applications
 
@@ -72,7 +80,7 @@ When a script throws after returning some rows, `$Rows = .\Script.ps1` leaves `$
 | Notepad++ (64-bit) | `Install-NotepadPlusPlus.ps1` | `Update-NotepadPlusPlus.ps1` | `Uninstall-NotepadPlusPlus.ps1` |
 | Google Chrome (64-bit Enterprise MSI) | `Install-Chrome.ps1` | `Update-Chrome.ps1` | `Uninstall-Chrome.ps1` |
 | Mozilla Firefox (64-bit MSI, Release or ESR) | `Install-Firefox.ps1` | `Update-Firefox.ps1` | `Uninstall-Firefox.ps1` |
-| SQL Server Management Studio (SSMS 21 and later) | `Install-Ssms.ps1` | `Update-Ssms.ps1` | `Uninstall-Ssms.ps1` |
+| SQL Server Management Studio (SSMS 21 and later; `Uninstall-Ssms.ps1 -MajorVersion 18`–`20` also removes the older setup-based SSMS) | `Install-Ssms.ps1` | `Update-Ssms.ps1` | `Uninstall-Ssms.ps1` |
 
 - `Install-*` installs the application when it is missing and leaves an installed one alone unless you pass `-Upgrade`.
 - `Update-*` upgrades only when the application is already installed. It runs `Install-*.ps1 -UpgradeOnly` from the same folder, so keep the two files together.
@@ -97,7 +105,7 @@ When a script throws after returning some rows, `$Rows = .\Script.ps1` leaves `$
 | Script | What it does |
 |---|---|
 | `Get-CertificateInventory.ps1` | Lists certificates in LocalMachine stores with expiry (`DaysRemaining`, `Expired`), key storage, usage, DNS names and CA details |
-| `Set-CertificateStore.ps1` | Imports (PFX/CER), removes, or moves a certificate between LocalMachine stores. Private keys are non-exportable unless `-Exportable` |
+| `Set-CertificateStore.ps1` | Imports (PFX/CER), removes, or moves a certificate between LocalMachine stores. Private keys are non-exportable unless `-Exportable`. `-Remove` also deletes the private key unless another certificate still uses it (`-KeepPrivateKey` keeps it) |
 
 - Importing a PFX adds only the certificate itself. Other certificates in the file are listed in a warning; `-IncludeChain` also imports the intermediates into the CA store. Root certificates are never imported.
 - Removing or moving a certificate that IIS (HTTP.sys), Remote Desktop or WinRM is using gives a warning first.
@@ -159,10 +167,10 @@ To use them on a server, copy `scripts/DSC/Resources` to the server, copy `scrip
 
 ### 5. Classic DSC (Windows PowerShell 5.1)
 
-`scripts/DSC/Classic` holds configurations for servers managed with classic DSC. Dot-source the file, call the configuration to compile a `.mof`, and apply it with `Start-DscConfiguration`. Compiled `.mof` files can contain credentials and are excluded from git. The resource modules must be installed on the server too; pushing a configuration doesn't copy them. `Invoke-RemoteScript.ps1 -Module` copies them from your machine when a server's copy is missing or older:
+`scripts/DSC/Classic` holds configurations for servers managed with classic DSC. Dot-source the file, call the configuration to compile a `.mof`, and apply it with `Start-DscConfiguration`. Compiled `.mof` files can contain credentials and are excluded from git. The resource modules must be installed on the server too; pushing a configuration doesn't copy them. `Copy-RemoteModule.ps1` copies them from your machine when a server's copy is missing or older:
 
 ```powershell
-.\scripts\Windows\Invoke-RemoteScript.ps1 -ComputerName web01 -Module WebAdministrationDsc, ComputerManagementDsc, cNtfsAccessControl
+.\scripts\Windows\Copy-RemoteModule.ps1 -ComputerName web01 -Module WebAdministrationDsc, ComputerManagementDsc, cNtfsAccessControl
 ```
 
 | File | What it does |
@@ -266,7 +274,7 @@ To undo the preset, pass the earlier list (the `PreviousValue` in its output) to
 |---|---|
 | `Install-WindowsServerFeature.ps1` | Installs Windows Server roles/features (Server only) |
 | `Uninstall-WindowsServerFeature.ps1` | Removes roles/features. Refuses, with no override, anything that would also remove PowerShell, .NET 4.x, WoW64, AD DS, AD CS, DNS on a domain controller, Hyper-V, Failover Clustering, storage services, Windows Defender or the desktop shell |
-| `Invoke-RemoteScript.ps1` | Runs a script from this repository on several servers at once (see "Running on other servers" above), and with `-Module` copies PowerShell modules to them when theirs are missing or older. A failure on one server doesn't stop the others; rows come first, then one error lists the failed servers |
+| `Copy-RemoteModule.ps1` | Copies PowerShell modules to servers when theirs are missing or older (e.g. the classic DSC modules). A failure on one server doesn't stop the others; rows come first, then one error lists the failed servers. To run a script on servers, give the script `-ComputerName` (see "Running on other servers" above) |
 
 ```powershell
 .\scripts\Windows\Install-WindowsServerFeature.ps1 -FeatureName Web-Server -IncludeManagementTools -WhatIf

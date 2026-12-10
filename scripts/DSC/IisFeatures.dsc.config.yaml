@@ -20,8 +20,9 @@
 # What it needs
 #   - Windows Server 2016 or later, an elevated session.
 #   - dsc.exe 3.3 or later (Install-DscV3.ps1) and PowerShell 7 (pwsh) on the target.
-#   - The Resources folder copied to the target and its folder on PATH (or in
-#     DSC_RESOURCE_PATH), so dsc finds WebServer/IisFeatures.
+#   - The Resources folder copied to the target and its folder on PATH, so dsc finds
+#     WebServer/IisFeatures (DSC_RESOURCE_PATH replaces that search, so it must also list
+#     dsc.exe's own folder).
 #   - .NET 3.5 (NetFx3) payload: its files are removed from Server images, so give
 #     net35SourcePaths (a "sources\sxs" folder from the matching Server ISO, local path)
 #     or set limitAccess to false so DISM may use Windows Update / WSUS.

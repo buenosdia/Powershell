@@ -28,8 +28,8 @@
 #     vc_redist.x64.exe, vc_redist.x86.exe, rewrite_amd64_en-US.msi,
 #     dotnet-hosting-<version>-win.exe and msoledbsql.msi. With sourcePath nothing is
 #     downloaded, and "latest" means the version of the file in that folder.
-#   - The Resources folder copied to the target with its folder on PATH (or in
-#     DSC_RESOURCE_PATH), and Install-WebServerPrerequisite.ps1 copied next to the
+#   - The Resources folder copied to the target with its folder on PATH (DSC_RESOURCE_PATH
+#     replaces that search, so it must also list dsc.exe's own folder), and Install-WebServerPrerequisite.ps1 copied next to the
 #     resource script (or ..\..\IIS from it, as in this repository, or give scriptPath).
 #
 # Surprises

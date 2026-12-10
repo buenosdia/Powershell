@@ -11,16 +11,36 @@ Changed = $false). See Install-Chrome.ps1 for the checks, the output object and 
 parameters. Keep both scripts in the same folder.
 .PARAMETER InstallerPath
 Path to an already downloaded googlechromestandaloneenterprise64.msi.
+With -ComputerName, a path on each server; a share works only if the server's computer account can read it.
 .PARAMETER Proxy
 Proxy server URI for the version lookup and the download.
 .PARAMETER ProxyCredential
 Credential for -Proxy. Without it, your Windows credentials are offered to the proxy.
+With -ComputerName, give it: your Windows credentials can't be passed on from the server.
 .PARAMETER TimeoutMinutes
 How long to wait for msiexec before failing. Default: 60.
+.PARAMETER ComputerName
+Runs the script on these computers instead of this one, over PowerShell remoting, all at
+once; this computer's own names run here. Values and paths are those on each server.
+A computer that can't be reached or fails returns a row holding the error message;
+after every row, one error lists the computers that failed.
+.PARAMETER Credential
+Account for the remote connections. Default: the current account. To pass one from
+powershell.exe, use -Command, not -File.
+.PARAMETER UseSSL
+Connects to the servers over HTTPS (WinRM port 5986).
+.PARAMETER ConfigurationName
+Remoting endpoint on the servers, e.g. PowerShell.7 (administrators only). Default: the
+server's default endpoint, Windows PowerShell 5.1.
+.PARAMETER SessionOption
+Options for the remote connections, from New-PSSessionOption. Default: no operation
+time-out, so long installs aren't cut off.
 .EXAMPLE
 .\Update-Chrome.ps1 -WhatIf
 .EXAMPLE
 .\Update-Chrome.ps1 -Verbose
+.EXAMPLE
+.\Update-Chrome.ps1 -ComputerName web01, web02 -UseSSL
 #>
 [CmdletBinding(SupportsShouldProcess)]
 [OutputType([pscustomobject])]
@@ -33,7 +53,17 @@ param(
     [pscredential]$ProxyCredential,
 
     [ValidateRange(1, 1440)]
-    [int]$TimeoutMinutes = 60
+    [int]$TimeoutMinutes = 60,
+
+    [string[]]$ComputerName,
+
+    [pscredential]$Credential,
+
+    [switch]$UseSSL,
+
+    [string]$ConfigurationName,
+
+    [System.Management.Automation.Remoting.PSSessionOption]$SessionOption
 )
 
 $ErrorActionPreference = 'Stop'

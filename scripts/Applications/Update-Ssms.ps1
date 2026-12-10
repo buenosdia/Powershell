@@ -15,21 +15,42 @@ Major release branch of SSMS to upgrade (21 or later). Default: 22.
 Pass --noWeb to the bootstrapper; use it with -InstallerPath pointing into an offline layout.
 .PARAMETER InstallerPath
 Path to an already downloaded vs_SSMS.exe bootstrapper (run in place).
+With -ComputerName, a path on each server; a share works only if the server's computer account can read it.
 .PARAMETER LayoutPath
 Folder for an offline layout: it is refreshed first and the upgrade runs from it (see
 Install-Ssms.ps1).
+With -ComputerName, a path on each server; a share works only if the server's computer account can read it.
 .PARAMETER LayoutLanguage
 Languages of the layout. Default: en-US.
 .PARAMETER Proxy
 Proxy server URI for the release lookup and the download.
 .PARAMETER ProxyCredential
 Credential for -Proxy. Without it, your Windows credentials are offered to the proxy.
+With -ComputerName, give it: your Windows credentials can't be passed on from the server.
 .PARAMETER TimeoutMinutes
 How long to wait for the Visual Studio Installer before failing. Default: 180.
+.PARAMETER ComputerName
+Runs the script on these computers instead of this one, over PowerShell remoting, all at
+once; this computer's own names run here. Values and paths are those on each server.
+A computer that can't be reached or fails returns a row holding the error message;
+after every row, one error lists the computers that failed.
+.PARAMETER Credential
+Account for the remote connections. Default: the current account. To pass one from
+powershell.exe, use -Command, not -File.
+.PARAMETER UseSSL
+Connects to the servers over HTTPS (WinRM port 5986).
+.PARAMETER ConfigurationName
+Remoting endpoint on the servers, e.g. PowerShell.7 (administrators only). Default: the
+server's default endpoint, Windows PowerShell 5.1.
+.PARAMETER SessionOption
+Options for the remote connections, from New-PSSessionOption. Default: no operation
+time-out, so long installs aren't cut off.
 .EXAMPLE
 .\Update-Ssms.ps1 -WhatIf
 .EXAMPLE
 .\Update-Ssms.ps1 -MajorVersion 22 -Verbose
+.EXAMPLE
+.\Update-Ssms.ps1 -ComputerName sql01, sql02 -UseSSL
 #>
 [CmdletBinding(SupportsShouldProcess)]
 [OutputType([pscustomobject])]
@@ -53,7 +74,17 @@ param(
     [pscredential]$ProxyCredential,
 
     [ValidateRange(1, 1440)]
-    [int]$TimeoutMinutes = 180
+    [int]$TimeoutMinutes = 180,
+
+    [string[]]$ComputerName,
+
+    [pscredential]$Credential,
+
+    [switch]$UseSSL,
+
+    [string]$ConfigurationName,
+
+    [System.Management.Automation.Remoting.PSSessionOption]$SessionOption
 )
 
 $ErrorActionPreference = 'Stop'

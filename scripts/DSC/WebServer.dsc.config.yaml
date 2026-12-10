@@ -21,7 +21,8 @@
 # What it needs
 #   Everything both pieces need (see their headers), with IisFeatures.dsc.config.yaml and
 #   WebPrerequisites.dsc.config.yaml in the same folder as this file, and the Resources
-#   folder (with PendingRestart.dsc.resource.json) on PATH or DSC_RESOURCE_PATH.
+#   folder (with PendingRestart.dsc.resource.json) on PATH. Not DSC_RESOURCE_PATH alone: it
+#   replaces that search, and dsc then can't find its own Microsoft.DSC/Include resource.
 #   Each piece can still be run on its own.
 #
 # Surprises

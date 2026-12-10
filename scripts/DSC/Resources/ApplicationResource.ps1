@@ -127,6 +127,9 @@ $Worker = {
         if ([bool](Get-InputValue $Desired 'noWeb' $false)) { $Arguments.NoWeb = $true }
     }
     $MajorVersion = Get-InputValue $Desired 'majorVersion' $null
+    if ($null -ne $MajorVersion -and [int]$MajorVersion -lt 21 -and $Ensure -eq 'Present') {
+        throw "SSMS $MajorVersion (a setup bundle, not a Visual Studio Installer product) can only be removed: use ensure Absent, or majorVersion 21 or later."
+    }
     if ($null -ne $MajorVersion) { $Arguments.MajorVersion = [int]$MajorVersion }
     Write-Verbose "Running $AppScript$(if ($ReadOnly) { ' -WhatIf' })"
     $Row = @(& $AppScript @Arguments) | Select-Object -Last 1
