@@ -21,6 +21,8 @@ Proxy server URI for the release lookup and the download.
 .PARAMETER ProxyCredential
 Credential for -Proxy. Without it, your Windows credentials are offered to the proxy.
 With -ComputerName, give it: your Windows credentials can't be passed on from the server.
+.PARAMETER RegisterDefaultAgent
+Also register Firefox's default browser agent task (off by default; see Install-Firefox.ps1).
 .PARAMETER TimeoutMinutes
 How long to wait for msiexec before failing. Default: 60.
 .PARAMETER ComputerName
@@ -61,6 +63,8 @@ param(
     [uri]$Proxy,
 
     [pscredential]$ProxyCredential,
+
+    [switch]$RegisterDefaultAgent,
 
     [ValidateRange(1, 1440)]
     [int]$TimeoutMinutes = 60,

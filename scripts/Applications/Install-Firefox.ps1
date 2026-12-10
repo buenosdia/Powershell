@@ -20,6 +20,13 @@ requested; under -WhatIf no installer is downloaded.
 With -InstallerPath no version lookup is made, so -Upgrade always runs the MSI. If msiexec
 fails, its log is kept in $env:TEMP and named in the error.
 
+Firefox's default browser agent (a scheduled task that reports which browser is the default
+to Mozilla) is not registered unless -RegisterDefaultAgent is given.
+
+In a remote session (PowerShell remoting, a network logon) msiexec runs as SYSTEM through a
+one-time scheduled task, because Firefox's setup starts firefox.exe background tasks that hang
+in a network logon.
+
 Returns one object: Date, ComputerName, Name, Channel, InstalledVersion (before),
 Architecture, LatestVersion, Version (after), UpToDate, Action (Installed, Updated, None or
 NotInstalled), Changed, RebootRequired, Message, Source and Verification. LatestVersion and
@@ -42,6 +49,8 @@ Proxy server URI for the release lookup and the download.
 .PARAMETER ProxyCredential
 Credential for -Proxy. Without it, your Windows credentials are offered to the proxy.
 With -ComputerName, give it: your Windows credentials can't be passed on from the server.
+.PARAMETER RegisterDefaultAgent
+Also register Firefox's default browser agent task (the MSI's REGISTER_DEFAULT_AGENT).
 .PARAMETER TimeoutMinutes
 How long to wait for msiexec before failing. Default: 60.
 .PARAMETER ComputerName
@@ -88,6 +97,8 @@ param(
     [uri]$Proxy,
 
     [pscredential]$ProxyCredential,
+
+    [switch]$RegisterDefaultAgent,
 
     [ValidateRange(1, 1440)]
     [int]$TimeoutMinutes = 60,
@@ -524,6 +535,53 @@ function Invoke-Installer {
     }
 }
 
+function Test-NetworkLogon {
+    # True in a network logon, such as a PowerShell remoting session (the NETWORK group, S-1-5-2, is in the token).
+    @([System.Security.Principal.WindowsIdentity]::GetCurrent().Groups | Where-Object { $_.Value -eq 'S-1-5-2' }).Count -gt 0
+}
+
+function Invoke-InstallerAsSystem {
+    # Runs an installer as SYSTEM through a one-time scheduled task, waits for it up to the timeout and
+    # returns its exit code. Firefox's setup and uninstaller start firefox.exe background tasks, which
+    # hang in a network logon (setup stalls, the uninstaller gives up); as SYSTEM they finish normally.
+    param([string]$FilePath, [string]$ArgumentList, [int]$Minutes)
+
+    $Attempt = 0
+    while ($true) {
+        $Attempt++
+        $TaskName = 'Firefox-setup-' + [guid]::NewGuid().ToString('N')
+        Write-VerboseLog "Running as SYSTEM (scheduled task $TaskName): $FilePath $ArgumentList"
+        $TaskAction = New-ScheduledTaskAction -Execute $FilePath -Argument $ArgumentList
+        $TaskSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes $Minutes) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+        $null = Register-ScheduledTask -TaskName $TaskName -Action $TaskAction -Settings $TaskSettings -User 'SYSTEM' -RunLevel Highest -Force
+        try {
+            Start-ScheduledTask -TaskName $TaskName
+            $Deadline = (Get-Date).AddMinutes($Minutes)
+            do {
+                Start-Sleep -Seconds 2
+                $TaskState = (Get-ScheduledTask -TaskName $TaskName).State
+                $ExitCode = (Get-ScheduledTaskInfo -TaskName $TaskName).LastTaskResult
+                # 267009: still running; 267011: not started yet.
+                $Finished = "$TaskState" -ne 'Running' -and @(267009, 267011) -notcontains $ExitCode
+            } while (-not $Finished -and (Get-Date) -lt $Deadline)
+            if (-not $Finished) {
+                Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+                throw "$FilePath (run as SYSTEM) was still running after $Minutes minutes and was stopped."
+            }
+        }
+        finally {
+            Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+        }
+        Write-VerboseLog "$FilePath exited with code $ExitCode"
+        if ($ExitCode -eq 1618 -and $Attempt -lt 5) {
+            Write-Warning "Another installation is in progress (exit code 1618). Waiting 60 seconds; attempt $Attempt of 5."
+            Start-Sleep -Seconds 60
+            continue
+        }
+        return $ExitCode
+    }
+}
+
 function Save-InstallerLog {
     # Moves an installer log to $env:TEMP so it survives the work folder cleanup; returns the new path.
     param([string]$Path)
@@ -749,8 +807,16 @@ if ($NeedsAction) {
             $Verification = if ($InstallerPath) { 'Signature' } else { 'SHA256+Signature' }
 
             $LogFile = Join-Path $WorkFolder 'Firefox-install.log'
-            $MsiArguments = "/i `"$MsiPath`" /qn /norestart /l*v `"$LogFile`""
-            $ExitCode = Invoke-Installer -FilePath (Join-Path $env:SystemRoot 'System32\msiexec.exe') -ArgumentList $MsiArguments -Minutes $TimeoutMinutes
+            # REGISTER_DEFAULT_AGENT: the agent only reports the default browser; a server has no use for it.
+            $AgentValue = if ($RegisterDefaultAgent) { 'true' } else { 'false' }
+            $MsiArguments = "/i `"$MsiPath`" /qn /norestart REGISTER_DEFAULT_AGENT=$AgentValue /l*v `"$LogFile`""
+            $MsiExec = Join-Path $env:SystemRoot 'System32\msiexec.exe'
+            $ExitCode = if (Test-NetworkLogon) {
+                Invoke-InstallerAsSystem -FilePath $MsiExec -ArgumentList $MsiArguments -Minutes $TimeoutMinutes
+            }
+            else {
+                Invoke-Installer -FilePath $MsiExec -ArgumentList $MsiArguments -Minutes $TimeoutMinutes
+            }
             if (@(0, 3010, 1641) -notcontains $ExitCode) {
                 $KeptLog = Save-InstallerLog -Path $LogFile
                 throw "Firefox: msiexec failed with exit code $ExitCode. Log: $KeptLog"

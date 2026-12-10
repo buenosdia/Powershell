@@ -11,6 +11,10 @@ checks that Firefox is no longer detected and fails if it is. If Firefox was run
 in use stay until the next restart (RebootRequired = $true). Run as administrator;
 -WhatIf works without elevation. Asks for confirmation unless -Confirm:$false is given.
 
+In a remote session (PowerShell remoting, a network logon) the uninstallers run as SYSTEM
+through a one-time scheduled task: Firefox's uninstaller starts a firefox.exe background task,
+which hangs in a network logon, and then gives up because Firefox seems to be in use.
+
 The Mozilla Maintenance Service is not removed (other Mozilla products may use it); a
 warning says so when it is still installed. If msiexec fails, its log is kept in $env:TEMP
 and named in the error.
@@ -408,6 +412,53 @@ function Invoke-Installer {
     }
 }
 
+function Test-NetworkLogon {
+    # True in a network logon, such as a PowerShell remoting session (the NETWORK group, S-1-5-2, is in the token).
+    @([System.Security.Principal.WindowsIdentity]::GetCurrent().Groups | Where-Object { $_.Value -eq 'S-1-5-2' }).Count -gt 0
+}
+
+function Invoke-InstallerAsSystem {
+    # Runs an installer as SYSTEM through a one-time scheduled task, waits for it up to the timeout and
+    # returns its exit code. Firefox's setup and uninstaller start firefox.exe background tasks, which
+    # hang in a network logon (setup stalls, the uninstaller gives up); as SYSTEM they finish normally.
+    param([string]$FilePath, [string]$ArgumentList, [int]$Minutes)
+
+    $Attempt = 0
+    while ($true) {
+        $Attempt++
+        $TaskName = 'Firefox-setup-' + [guid]::NewGuid().ToString('N')
+        Write-VerboseLog "Running as SYSTEM (scheduled task $TaskName): $FilePath $ArgumentList"
+        $TaskAction = New-ScheduledTaskAction -Execute $FilePath -Argument $ArgumentList
+        $TaskSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes $Minutes) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+        $null = Register-ScheduledTask -TaskName $TaskName -Action $TaskAction -Settings $TaskSettings -User 'SYSTEM' -RunLevel Highest -Force
+        try {
+            Start-ScheduledTask -TaskName $TaskName
+            $Deadline = (Get-Date).AddMinutes($Minutes)
+            do {
+                Start-Sleep -Seconds 2
+                $TaskState = (Get-ScheduledTask -TaskName $TaskName).State
+                $ExitCode = (Get-ScheduledTaskInfo -TaskName $TaskName).LastTaskResult
+                # 267009: still running; 267011: not started yet.
+                $Finished = "$TaskState" -ne 'Running' -and @(267009, 267011) -notcontains $ExitCode
+            } while (-not $Finished -and (Get-Date) -lt $Deadline)
+            if (-not $Finished) {
+                Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+                throw "$FilePath (run as SYSTEM) was still running after $Minutes minutes and was stopped."
+            }
+        }
+        finally {
+            Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+        }
+        Write-VerboseLog "$FilePath exited with code $ExitCode"
+        if ($ExitCode -eq 1618 -and $Attempt -lt 5) {
+            Write-Warning "Another installation is in progress (exit code 1618). Waiting 60 seconds; attempt $Attempt of 5."
+            Start-Sleep -Seconds 60
+            continue
+        }
+        return $ExitCode
+    }
+}
+
 function Save-InstallerLog {
     # Moves an installer log to $env:TEMP so it survives the work folder cleanup; returns the new path.
     param([string]$Path)
@@ -569,7 +620,12 @@ if ($Installed) {
                     continue
                 }
 
-                $ExitCode = Invoke-Installer -FilePath $Step.FilePath -ArgumentList $Arguments -Minutes $TimeoutMinutes
+                $ExitCode = if (Test-NetworkLogon) {
+                    Invoke-InstallerAsSystem -FilePath $Step.FilePath -ArgumentList $Arguments -Minutes $TimeoutMinutes
+                }
+                else {
+                    Invoke-Installer -FilePath $Step.FilePath -ArgumentList $Arguments -Minutes $TimeoutMinutes
+                }
                 if ($Step.Method -eq 'Msi' -and $ExitCode -eq 1605) {
                     Write-VerboseLog "Firefox: product $($Step.ProductCode) was already absent (exit code 1605)."
                     continue
