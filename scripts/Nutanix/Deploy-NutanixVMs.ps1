@@ -180,7 +180,6 @@ begin {
     $ErrorActionPreference = 'Stop'
 
     function Write-VerboseLog {
-        # Verbose text with the date and computer name, so logs from several servers can be merged.
         param([string]$Message)
         Write-Verbose "$(Get-Date) [$env:COMPUTERNAME] $Message"
     }

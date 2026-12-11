@@ -80,15 +80,13 @@ $ProgressPreference = 'SilentlyContinue'
 $ThisComputer = $env:COMPUTERNAME
 
 function Write-VerboseLog {
-    # Verbose text with the date and computer name, so logs from several servers can be merged.
     param([string]$Message)
     Write-Verbose "$(Get-Date) [$env:COMPUTERNAME] $Message"
 }
 
 function Invoke-ScriptOnServer {
-    # Runs this script on the computers in -ComputerName and returns their rows: this computer's own
-    # names here, all other servers at once over PowerShell remoting. Every variable starts with
-    # Remoting, so the script run here can't read one of them in place of its own (dynamic scoping).
+    # Runs this script on the -ComputerName servers over PowerShell remoting and returns their rows.
+    # Every variable starts with Remoting so it cannot clash with the script's own (dynamic scoping).
     param(
         [System.Management.Automation.InvocationInfo]$RemotingInvocation,
         [System.Collections.IDictionary]$RemotingBound
@@ -98,10 +96,6 @@ function Invoke-ScriptOnServer {
     $RemotingFailures = New-Object System.Collections.Generic.List[string]
     $RemotingFailedComputers = New-Object System.Collections.Generic.List[string]
 
-    # A computer that fails still gets a row with the script's usual columns, read from the first
-    # [pscustomobject]@{ Date = ...; ComputerName = ... } in the script: the error goes in Message
-    # (or Detail or Problems when the rows have no Message; else a Message column is added),
-    # Changed and Success are $false, and the other columns are empty.
     $RemotingHelper = $RemotingScript.ScriptBlock.Ast.Find({ param($Node) $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $Node.Name -eq 'Invoke-ScriptOnServer' }, $true)
     $RemotingColumns = @('Date', 'ComputerName')
     $RemotingTypeName = ''
@@ -148,7 +142,6 @@ function Invoke-ScriptOnServer {
         [pscustomobject]$RemotingRow
     }
 
-    # powershell.exe -File passes "-ComputerName a,b" as one string.
     $RemotingNetwork = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()
     $RemotingSelf = @('.', 'localhost', '127.0.0.1', '::1', $env:COMPUTERNAME, $RemotingNetwork.HostName)
     if ($RemotingNetwork.DomainName) {
@@ -170,9 +163,6 @@ function Invoke-ScriptOnServer {
         throw '-ComputerName holds no computer name.'
     }
 
-    # The script's own parameters, without the remoting ones and those that only mean something here.
-    # A switch becomes a boolean: the switch object doesn't survive the trip to the server.
-    # ProgressAction (PowerShell 7.4+) is unknown to a Windows PowerShell 5.1 endpoint.
     $RemotingSkip = @('ComputerName', 'Credential', 'UseSSL', 'ConfigurationName', 'SessionOption', 'OutVariable', 'OutBuffer', 'PipelineVariable', 'ErrorVariable', 'WarningVariable', 'InformationVariable', 'ProgressAction')
     $RemotingForward = @{}
     foreach ($RemotingKey in @($RemotingBound.Keys)) {
@@ -184,12 +174,9 @@ function Invoke-ScriptOnServer {
             $RemotingForward[$RemotingKey] = $RemotingValue
         }
     }
-    # -WhatIf inherited from a calling script isn't among the bound parameters.
     if ($WhatIfPreference -and $RemotingScript.Parameters.ContainsKey('WhatIf')) {
         $RemotingForward['WhatIf'] = $true
     }
-    # Whether the script prompts depends on this session's $ConfirmPreference, which the servers
-    # don't share, so it goes as -Confirm when -Confirm wasn't given.
     $RemotingBinding = @($RemotingScript.ScriptBlock.Attributes | Where-Object { $_ -is [System.Management.Automation.CmdletBindingAttribute] })
     $RemotingPrompts = $RemotingBinding.Count -gt 0 -and $RemotingBinding[0].SupportsShouldProcess
     if ($RemotingPrompts -and -not $RemotingForward.ContainsKey('Confirm') -and -not $RemotingForward['WhatIf']) {
@@ -207,7 +194,6 @@ function Invoke-ScriptOnServer {
             Write-VerboseLog "This computer's own names run here in this session, without -$($RemotingIgnored -join ', -')."
         }
         if ($RemotingServers.Count -eq 0) {
-            # Only this computer: run as usual, so an error keeps its original form.
             & $RemotingScript.Path @RemotingForward
             return
         }
@@ -219,20 +205,17 @@ function Invoke-ScriptOnServer {
         }
     }
 
-    $RemotingSessionParameters = @{ ErrorAction = 'Stop' }
+    $RemotingThrottle = 64
+    $RemotingSessionParameters = @{}
     foreach ($RemotingKey in 'Credential', 'UseSSL', 'ConfigurationName', 'SessionOption') {
         if ($RemotingBound.ContainsKey($RemotingKey)) {
             $RemotingSessionParameters[$RemotingKey] = $RemotingBound[$RemotingKey]
         }
     }
     if (-not $RemotingSessionParameters.ContainsKey('SessionOption')) {
-        # Installs can run for hours; the scripts' own time-outs limit them, not WinRM's 3 minutes.
         $RemotingSessionParameters['SessionOption'] = New-PSSessionOption -OperationTimeout 0
     }
 
-    # A script that loads files next to it ($PSScriptRoot), or uses $Script: variables (which need a
-    # real script scope), gets its folder copied to the server's temp folder (also under -WhatIf);
-    # any other script is sent as text, so nothing is written to the server.
     $RemotingFolder = ''
     $RemotingText = ''
     if ($null -ne $RemotingScript.ScriptBlock.Ast.Find({ param($Node) $Node -is [System.Management.Automation.Language.VariableExpressionAst] -and ($Node.VariablePath.UserPath -eq 'PSScriptRoot' -or $Node.VariablePath.IsScript) }, $true)) {
@@ -252,9 +235,6 @@ function Invoke-ScriptOnServer {
     }
     $RemotingRun = {
         param($FolderName, $Leaf, $ScriptText, $Arguments)
-        # A throw would end Invoke-Command for every server, so it comes back as a marker, and so do
-        # errors and warnings (remoting would show them without the server's name). Rows go back as
-        # CliXml text, because remoting keeps only one level of nested properties.
         try {
             if ($FolderName) {
                 $Command = Join-Path (Join-Path $env:TEMP $FolderName) $Leaf
@@ -295,14 +275,47 @@ function Invoke-ScriptOnServer {
         $RemotingHosts += $env:COMPUTERNAME
     }
     try {
+        $RemotingOpened = @()
+        $RemotingOpenErrors = @()
+        $RemotingNameOf = @{}
+        if ($RemotingServers.Count -gt 0) {
+            Write-VerboseLog "Connecting to $($RemotingServers -join ', ')"
+            try {
+                $RemotingOpened = @(New-PSSession -ComputerName $RemotingServers.ToArray() -ThrottleLimit $RemotingThrottle @RemotingSessionParameters -ErrorAction SilentlyContinue -ErrorVariable RemotingOpenErrors)
+            }
+            catch {
+                $RemotingOpenErrors = @($_)
+            }
+            foreach ($RemotingSession in $RemotingOpened) {
+                $RemotingSessions.Add($RemotingSession)
+            }
+        }
+        if ($RemotingOpened.Count -gt 0) {
+            Invoke-Command -Session $RemotingOpened -ScriptBlock $RemotingHostName -ThrottleLimit $RemotingThrottle -ErrorAction SilentlyContinue |
+                ForEach-Object { $RemotingNameOf[$_.PSComputerName] = "$_" }
+        }
         foreach ($RemotingName in $RemotingServers) {
-            # The name given, until the server's own name is known.
             $RemotingHost = $RemotingName
             try {
-                Write-VerboseLog "Connecting to $RemotingName"
-                $RemotingSession = New-PSSession -ComputerName $RemotingName @RemotingSessionParameters
-                $RemotingSessions.Add($RemotingSession)
-                $RemotingHost = "$(Invoke-Command -Session $RemotingSession -ScriptBlock $RemotingHostName)"
+                $RemotingSession = $RemotingOpened | Where-Object { $_.ComputerName -eq $RemotingName } | Select-Object -First 1
+                if (-not $RemotingSession) {
+                    $RemotingReason = "Could not connect to $RemotingName."
+                    foreach ($RemotingError in @($RemotingOpenErrors)) {
+                        $RemotingTarget = $RemotingError.TargetObject
+                        if ($RemotingTarget -and $RemotingTarget.PSObject.Properties['ConnectionInfo']) {
+                            $RemotingTarget = $RemotingTarget.ConnectionInfo.ComputerName
+                        }
+                        if ("$RemotingTarget" -eq $RemotingName -or @($RemotingOpenErrors).Count -eq 1) {
+                            $RemotingReason = $RemotingError.Exception.Message
+                            break
+                        }
+                    }
+                    throw $RemotingReason
+                }
+                if (-not $RemotingNameOf[$RemotingName]) {
+                    throw "$RemotingName did not return its computer name."
+                }
+                $RemotingHost = $RemotingNameOf[$RemotingName]
                 if ($RemotingHosts -contains $RemotingHost) {
                     Write-Warning "$RemotingName is $RemotingHost, which -ComputerName already names; the script runs there once."
                     continue
@@ -323,7 +336,6 @@ function Invoke-ScriptOnServer {
             }
         }
 
-        # Confirmation prompts from several servers at once would mix, so then they run one by one.
         $RemotingOneByOne = $false
         if ($RemotingReady.Count -gt 1 -and -not $RemotingForward['WhatIf'] -and $RemotingForward.ContainsKey('Confirm')) {
             $RemotingOneByOne = [bool]$RemotingForward['Confirm']
@@ -341,7 +353,7 @@ function Invoke-ScriptOnServer {
         foreach ($RemotingGroup in $RemotingGroups) {
             Write-VerboseLog "Running $($RemotingScript.Name) on $(@($RemotingGroup | ForEach-Object { $_.ComputerName }) -join ', ')"
             $RemotingErrors = $null
-            Invoke-Command -Session $RemotingGroup -ScriptBlock $RemotingRun -ArgumentList $RemotingFolder, $RemotingScript.Name, $RemotingText, $RemotingForward -ErrorAction SilentlyContinue -ErrorVariable RemotingErrors |
+            Invoke-Command -Session $RemotingGroup -ScriptBlock $RemotingRun -ArgumentList $RemotingFolder, $RemotingScript.Name, $RemotingText, $RemotingForward -ThrottleLimit $RemotingThrottle -ErrorAction SilentlyContinue -ErrorVariable RemotingErrors |
                 ForEach-Object {
                     if ($_ -is [string]) {
                         [System.Management.Automation.PSSerializer]::Deserialize([string]$_)
