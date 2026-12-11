@@ -19,8 +19,7 @@ The configuration:
   - sets MSDTC network security (Mutual authentication, no inbound/outbound) and turns
     SNA LU 6.2 (mainframe) transactions off, although Windows has them on
 
-Every insecure setting of the original build is off by default and has a parameter
-to loosen it per server.
+Insecure settings are off by default; each has a parameter to loosen it per server.
 
 Required DSC resource modules (install on the authoring machine and the node):
   PSDesiredStateConfiguration 1.1 (built in), WebAdministrationDsc 4.1.0 or later,

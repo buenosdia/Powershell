@@ -5,9 +5,8 @@
 #   Redistributable v14 (x64 and x86), IIS URL Rewrite 2.1, the ASP.NET Core Hosting
 #   Bundle (latest release of the chosen .NET channel, by default the newest long-term
 #   support one) and Microsoft OLE DB Driver 19 for SQL Server.
-#   It is the "WebPrerequisites" piece of splitting WebServerDsc.ps1 into
-#   DSC v3 documents. Apply IisFeatures.dsc.config.yaml first: URL Rewrite and the Hosting
-#   Bundle need IIS.
+#   IIS must be installed first (for example with IisFeatures.dsc.config.yaml): URL
+#   Rewrite and the Hosting Bundle need it.
 #
 # How it works
 #   The custom resource WebServer/Prerequisites (Resources/WebPrerequisites.dsc.resource.json
@@ -21,7 +20,7 @@
 #   time, so test turns false when Microsoft ships an update, and the next set installs it.
 #
 # What it needs
-#   - dsc.exe 3.3 or later (Install-DscV3.ps1), PowerShell 7 (pwsh), an elevated session
+#   - dsc.exe 3.3 or later, PowerShell 7 (pwsh), an elevated session
 #     for set, x64.
 #   - Internet access to Microsoft's download sites (through proxy if you set it), or
 #     sourcePath: a folder on the target that already holds the installers, named
@@ -29,8 +28,9 @@
 #     dotnet-hosting-<version>-win.exe and msoledbsql.msi. With sourcePath nothing is
 #     downloaded, and "latest" means the version of the file in that folder.
 #   - The Resources folder copied to the target with its folder on PATH (DSC_RESOURCE_PATH
-#     replaces that search, so it must also list dsc.exe's own folder), and Install-WebServerPrerequisite.ps1 copied next to the
-#     resource script (or ..\..\IIS from it, as in this repository, or give scriptPath).
+#     replaces that search, so it must also list dsc.exe's own folder), and
+#     Install-WebServerPrerequisite.ps1 copied next to the resource script (or ..\..\IIS
+#     from it, as in this repository, or give scriptPath).
 #
 # Surprises
 #   - get and test download the installers to a temporary folder to read their versions

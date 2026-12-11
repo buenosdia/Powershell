@@ -2,24 +2,21 @@
 #
 # What it does
 #   Installs the IIS role, the .NET 4.x / WCF / WAS features, SNMP and (optionally)
-#   the IIS management tools and .NET Framework 3.5 that WebServerDsc.ps1 installs.
-#   It is the "IisFeatures" piece of splitting WebServerDsc.ps1 into DSC v3 documents
-#   and only installs features: it never removes one.
+#   the IIS management tools and .NET Framework 3.5. It only installs features: it never
+#   removes one.
 #
 # Resource
 #   WebServer/IisFeatures, the custom resource in Resources/ (IisFeatures.dsc.resource.json
-#   and IisFeaturesResource.ps1, PowerShell 7 with the DISM cmdlets). Microsoft's
-#   WindowsFeatureList resource isn't used because its test can never pass: it doesn't
-#   echo enableAll / sourcePaths / limitAccess back, so every feature counts as different.
-#   It takes DISM feature names, NOT the ServerManager names WebServerDsc.ps1 uses
-#   (Web-Server is IIS-WebServerRole, NET-Framework-Core is NetFx3, ...). Each default
-#   below is followed by the ServerManager name it replaces. All names were checked on Windows
-#   Server 2022; names marked "Server only" don't exist on Windows client. To list the
-#   names on a target: dism /online /get-features /format:table
+#   and IisFeaturesResource.ps1, PowerShell 7 with the DISM cmdlets).
+#   It takes DISM feature names, not Install-WindowsFeature names (Web-Server is
+#   IIS-WebServerRole, NET-Framework-Core is NetFx3, ...). Each default below is followed
+#   by its Install-WindowsFeature name. All names were checked on Windows Server 2022;
+#   names marked "Server only" don't exist on Windows client. To list the names on a
+#   target: dism /online /get-features /format:table
 #
 # What it needs
 #   - Windows Server 2016 or later, an elevated session.
-#   - dsc.exe 3.3 or later (Install-DscV3.ps1) and PowerShell 7 (pwsh) on the target.
+#   - dsc.exe 3.3 or later and PowerShell 7 (pwsh) on the target.
 #   - The Resources folder copied to the target and its folder on PATH, so dsc finds
 #     WebServer/IisFeatures (DSC_RESOURCE_PATH replaces that search, so it must also list
 #     dsc.exe's own folder).
@@ -107,7 +104,7 @@ parameters:
   includeManagementTools:
     type: bool
     defaultValue: true
-    description: Also install managementFeatures (WebServerDsc.ps1 installs them).
+    description: Also install managementFeatures.
   managementFeatures:
     type: array
     description: DISM names of the IIS management tools installed when includeManagementTools is true.

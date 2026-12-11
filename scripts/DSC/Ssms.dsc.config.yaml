@@ -15,7 +15,7 @@
 #           metadata.Microsoft.DSC.restartRequired.
 #
 # What it needs
-#   - dsc.exe 3.3 or later (Install-DscV3.ps1), PowerShell 7, an elevated session and x64
+#   - dsc.exe 3.3 or later, PowerShell 7, an elevated session and x64
 #     Windows.
 #   - The resource folder (scripts/DSC/Resources) on the dsc search path: add it to PATH
 #     (DSC_RESOURCE_PATH replaces that search, so it must also list dsc.exe's own folder).

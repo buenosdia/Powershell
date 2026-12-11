@@ -10,8 +10,6 @@ the server has no copy or only an older one (Windows PowerShell 5.1, PowerShell 
 classic DSC all load modules from there). A newer copy on the server is left alone; nothing
 is ever downgraded or removed. One row per module per server, with Changed.
 
-To run a script from this repository on servers, give the script itself -ComputerName.
-
 Things that may surprise you:
   - The remote session decides elevation: an administrator connecting over WinRM gets an
     elevated session. Writing to %ProgramFiles% needs one.
@@ -39,7 +37,7 @@ Remoting endpoint, e.g. PowerShell.7. Default: the server's default (Windows Pow
 Session options, e.g. New-PSSessionOption -OperationTimeout 0.
 .EXAMPLE
 .\Copy-RemoteModule.ps1 -ComputerName web01.example.com -UseSSL -Credential (Get-Credential) -Module WebAdministrationDsc, ComputerManagementDsc, cNtfsAccessControl
-Copies the modules WebServerDsc.ps1 needs; then compile it here and push it with Start-DscConfiguration.
+Copies three DSC resource modules to a node, so a configuration that uses them can be pushed with Start-DscConfiguration.
 .EXAMPLE
 .\Copy-RemoteModule.ps1 -ComputerName web01, web02 -Module ComputerManagementDsc -WhatIf
 #>
