@@ -5,7 +5,7 @@
 Checks, and with -Apply creates and secures, one subfolder in every site folder under a web root.
 .DESCRIPTION
 For every folder under -RootPath whose name matches -SiteFilter, the script looks at the
-subfolder named -FolderName (for example D:\wwwroot\Main\<site>\AVScan) and compares it with
+subfolder named -FolderName (for example D:\wwwroot\<site>\Uploads) and compares it with
 this baseline:
 
   Owner        BUILTIN\Administrators
@@ -53,14 +53,14 @@ server's default endpoint, Windows PowerShell 5.1.
 Options for the remote connections, from New-PSSessionOption. Default: no operation
 time-out, so long installs aren't cut off.
 .EXAMPLE
-.\Set-SiteSubfolderPermission.ps1 -RootPath D:\wwwroot\Main -FolderName AVScan
+.\Set-SiteSubfolderPermission.ps1 -RootPath D:\wwwroot -FolderName Uploads
 .EXAMPLE
-.\Set-SiteSubfolderPermission.ps1 -RootPath D:\wwwroot\Main -FolderName AVScan -SiteFilter 'Contoso-*' -Apply -WhatIf
+.\Set-SiteSubfolderPermission.ps1 -RootPath D:\wwwroot -FolderName Uploads -SiteFilter 'Contoso-*' -Apply -WhatIf
 .EXAMPLE
-.\Set-SiteSubfolderPermission.ps1 -RootPath D:\wwwroot\Main -FolderName AVScan -ComputerName (Get-Content .\servers.txt) |
+.\Set-SiteSubfolderPermission.ps1 -RootPath D:\wwwroot -FolderName Uploads -ComputerName (Get-Content .\servers.txt) |
     Where-Object { $_.Result -ne 'Compliant' }
 .EXAMPLE
-.\Set-SiteSubfolderPermission.ps1 -RootPath D:\wwwroot\Main -FolderName AVScan -ComputerName web01, web02 -UseSSL -Apply
+.\Set-SiteSubfolderPermission.ps1 -RootPath D:\wwwroot -FolderName Uploads -ComputerName web01, web02 -UseSSL -Apply
 #>
 [CmdletBinding(SupportsShouldProcess, DefaultParameterSetName = 'Check')]
 [OutputType([pscustomobject])]

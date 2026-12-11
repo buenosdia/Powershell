@@ -124,7 +124,7 @@ When a script throws after returning some rows, `$Rows = .\Script.ps1` leaves `$
 
 | Script | What it does |
 |---|---|
-| `Install-DscV3.ps1` | Installs or updates dsc.exe from the GitHub release zip (latest stable, or `-Version`), refusing any download whose SHA256 doesn't match. `-Path` and `-Sha256` for offline servers; `-Proxy`, `-ProxyCredential` and `-GitHubToken` for restricted networks. winget isn't used: its MSIX build can't run the DISM resources |
+| `Install-DscV3.ps1` | Installs or updates dsc.exe from the GitHub release zip (latest stable, or `-Version`), refusing any download whose SHA256 doesn't match. `-Path` and `-Sha256` for offline servers; `-Proxy`, `-ProxyCredential` and `-GitHubToken` for restricted networks |
 | `Uninstall-DscV3.ps1` | Removes dsc.exe and its PATH entry |
 
 `-InstallPath` must be missing, empty, or an existing DSC folder; the scripts refuse system folders and folders that hold anything else. Uninstalling removes the whole DSC folder, including files you added to it. Programs and services that are already running keep the old PATH until they are restarted.
@@ -152,7 +152,7 @@ dsc config test --file .\scripts\DSC\WebServer.dsc.config.yaml
 
 ### 3. Custom resources
 
-The documents use custom DSC v3 resources in `scripts/DSC/Resources` (PowerShell 7 scripts with a `.dsc.resource.json` manifest each). Their `test` is accurate, and `set` reports a needed restart in dsc's `restartRequired` metadata.
+The documents use custom DSC v3 resources in `scripts/DSC/Resources` (PowerShell 7 scripts with a `.dsc.resource.json` manifest each). `set` reports a needed restart in dsc's `restartRequired` metadata.
 
 | Resource | What it does |
 |---|---|
@@ -193,7 +193,7 @@ To use them on a server, copy `scripts/DSC/Resources` to the server, copy `scrip
 | `Restart-IisAppPool.ps1` | Recycles an app pool, waits for a new worker process, and optionally checks a URL (`-HealthUri`, or `-HealthPath` on localhost). A stopped pool is left alone unless you pass `-Start` |
 | `Set-IisMachineKey.ps1` | Sets new ASP.NET machine keys (HMACSHA256 / AES-256) at machine level, for a site path or for given `web.config` files, after an Administrators-only backup. `-RestoreFrom` undoes it; `-ExportKeysTo` and `-ImportKeysFrom` share keys across a farm |
 | `Install-WebServerPrerequisite.ps1` | Installs or updates to the latest: Visual C++ Redistributable v14 (x64 and x86), URL Rewrite 2.1, the ASP.NET Core Hosting Bundle and OLE DB Driver 19. Every installer must be Microsoft-signed before anything installs. `-WhatIf` reports what is out of date |
-| `Set-SiteSubfolderPermission.ps1` | Checks one subfolder (e.g. `AVScan`) in every site folder under a web root against a fixed baseline: owner Administrators, inheritance off, SYSTEM and Administrators full control, Users read, `IIS_IUSRS` modify. Only reports by default (`-Check`); `-Apply` creates missing folders and replaces the owner and permissions where they differ |
+| `Set-SiteSubfolderPermission.ps1` | Checks one subfolder (e.g. `Uploads`) in every site folder under a web root against a fixed baseline: owner Administrators, inheritance off, SYSTEM and Administrators full control, Users read, `IIS_IUSRS` modify. Only reports by default (`-Check`); `-Apply` creates missing folders and replaces the owner and permissions where they differ |
 | `Remove-IisTempPermission.ps1` | Removes explicit `IIS_IUSRS` allow permissions from `%windir%\Temp` and reports the removed rules so the change can be undone |
 
 - `Set-IisConfiguration.ps1` checks a new binding against every site, allows one action per binding in a batch, and warns when a certificate change on a shared address and port also affects other sites. If you decline one confirmation, the whole batch is cancelled.
@@ -277,7 +277,7 @@ To undo the preset, pass the earlier list (the `PreviousValue` in its output) to
 |---|---|
 | `Install-WindowsServerFeature.ps1` | Installs Windows Server roles/features (Server only) |
 | `Uninstall-WindowsServerFeature.ps1` | Removes roles/features. Refuses, with no override, anything that would also remove PowerShell, .NET 4.x, WoW64, AD DS, AD CS, DNS on a domain controller, Hyper-V, Failover Clustering, storage services, Windows Defender or the desktop shell |
-| `Copy-RemoteModule.ps1` | Copies PowerShell modules to servers when theirs are missing or older (e.g. the classic DSC modules). A failure on one server doesn't stop the others; rows come first, then one error lists the failed servers. To run a script on servers, give the script `-ComputerName` (see "Running on other servers" above) |
+| `Copy-RemoteModule.ps1` | Copies PowerShell modules to servers when theirs are missing or older (e.g. the classic DSC modules). A failure on one server doesn't stop the others; rows come first, then one error lists the failed servers |
 
 ```powershell
 .\scripts\Windows\Install-WindowsServerFeature.ps1 -FeatureName Web-Server -IncludeManagementTools -WhatIf
