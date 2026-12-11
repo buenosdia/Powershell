@@ -1,8 +1,3 @@
-#
-# Module manifest for module 'DscEndpoint'
-# Created with New-ModuleManifest; comments trimmed.
-#
-
 @{
     RootModule           = 'DscEndpoint.psm1'
     ModuleVersion        = '0.1.0'
